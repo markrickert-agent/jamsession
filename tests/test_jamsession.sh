@@ -18,7 +18,8 @@ unset JAMSESSION_HOME JAMSESSION_ADAPTER_DIR JAMSESSION_CONFIG JAMSESSION_SKILL_
   JAMSESSION_SECURITY_BIN JAMSESSION_SPEND \
   JAMSESSION_ACCOUNT_KIND JAMSESSION_ACCOUNT_NAME JAMSESSION_ACCOUNT_BACKEND \
   JAMSESSION_ACCOUNT_PROVIDER JAMSESSION_MODELS JAMSESSION_FAILOVER_STEP \
-  JAMSESSION_USAGE_CACHE JAMSESSION_STREAM JAMSESSION_STREAM_CLI
+  JAMSESSION_USAGE_CACHE JAMSESSION_STREAM JAMSESSION_STREAM_CLI \
+  JAMSESSION_EVENTS JAMSESSION_EVENTS_PATH JAMSESSION_PROVIDER_CHILD
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TEMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/jamsession-test.XXXXXX")"
@@ -411,10 +412,19 @@ if [ -n "${FAKE_GROK_402:-}" ]; then
   printf '%s\n' 'Error: Internal error: {' '  "message": "API error (status 402 Payment Required): Grok Build usage balance exhausted",' '  "http_status": 402' '}' >&2
   exit 1
 fi
+if [ -n "${FAKE_GROK_TOOL_BOUNDARY:-}" ]; then
+  printf '%s\n' '{"type":"text","data":"A"}' '{"type":"tool_use","id":"t1","toolName":"read"}' \
+    '{"type":"tool_result","toolCallId":"t1","data":"TOOL_OUTPUT"}' '{"type":"text","data":"B"}'
+  exit 0
+fi
 if [ -n "${FAKE_GROK_STREAM:-}" ]; then
-  printf '%s\n' '{"type":"text","data":"Checking the "}' '{"type":"text","data":"claim."}' \
-    '{"type":"tool_call","toolName":"run_terminal_command"}' '{"type":"text","data":"FINAL "}' \
-    '{"type":"text","data":"ANSWER"}' '{"type":"tool_call","toolName":"todo_write"}' '{"type":"end","stopReason":"end_turn"}'
+  printf '%s\n' '{"type":"thinking","data":"SECRET_REASON"}' \
+    '{"type":"text","data":"Checking the "}' '{"type":"text","data":"claim."}' \
+    '{"type":"tool_call","id":"t1","toolName":"run_terminal_command","arguments":{"command":"ls"}}' \
+    '{"type":"tool_result","toolCallId":"t1","data":"TOOL_OUTPUT","isError":false}' \
+    '{"type":"text","data":"FINAL "}' '{"type":"text","data":"ANSWER"}' \
+    '{"type":"tool_call","toolName":"todo_write"}' \
+    '{"type":"end","stopReason":"end_turn","usage":{"inputTokens":11,"outputTokens":5,"cacheReadTokens":7}}'
   exit 0
 fi
 printf '%s\n' GROK_RESULT
@@ -2367,10 +2377,21 @@ elif [ "${FAKE_CLAUDE_MODE:-deltas}" = synthetic_model ]; then
     '{"type":"result","subtype":"success","is_error":true,"result":"Request failed"}'
 elif [ "${FAKE_CLAUDE_MODE:-deltas}" = nested ]; then
   [ -z "${JAMSESSION_STREAM+x}${JAMSESSION_STREAM_CLI+x}${JAMSESSION_STREAM_ACTIVE+x}" ] || exit 1
+  [ -z "${JAMSESSION_EVENTS+x}${JAMSESSION_EVENTS_PATH+x}${JAMSESSION_EVENTS_ACTIVE+x}" ] || exit 1
   FAKE_CLAUDE_MODE=text_only "$JAMSESSION_CLI" run claude new default high read 'inner run' || exit $?
 elif [ "${FAKE_CLAUDE_MODE:-deltas}" = text_only ]; then
   printf '%s\n' 'NON_STREAM_TEXT'
+elif [ "${FAKE_CLAUDE_MODE:-deltas}" = unknown ]; then
+  printf '%s\n' \
+    '{"type":"mystery","mystery":1}' \
+    'not json at all' \
+    '{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"KNOWN_TEXT"}]}}' \
+    '{"type":"result","subtype":"success","result":"KNOWN_TEXT"}'
+  printf '%s' '{"type":"partial"'
 else
+  case " $* " in
+    *" --output-format text "*) printf '%s\n' 'All done.'; exit "${FAKE_EXIT:-0}" ;;
+  esac
   printf '%s\n' \
     '{"type":"system","subtype":"init","session_id":"s1"}' \
     '{"type":"stream_event","event":{"type":"message_start","message":{"id":"m1"}}}' \
@@ -2381,20 +2402,20 @@ else
     '{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Checking "}}}' \
     '{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"files."}}}' \
     '{"type":"stream_event","event":{"type":"content_block_stop","index":1}}' \
-    '{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"Checking files."}]}}' \
+    '{"type":"assistant","parent_tool_use_id":"parent-1","message":{"id":"m1","content":[{"type":"thinking","thinking":"SECRET_THINK"},{"type":"text","text":"Checking files."}]}}' \
     '{"type":"stream_event","event":{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"t1","name":"Bash","input":{}}}}' \
     '{"type":"stream_event","event":{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"cmd\":\"ls\"}"}}}' \
     '{"type":"stream_event","event":{"type":"content_block_stop","index":2}}' \
-    '{"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"cmd":"ls"}}]}}' \
+    '{"type":"assistant","message":{"id":"m1","parent_tool_use_id":"parent-1","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"cmd":"ls"}}]}}' \
     '{"type":"stream_event","event":{"type":"message_stop"}}' \
-    '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"TOOL_OUTPUT"}]}}' \
+    '{"type":"user","parent_tool_use_id":"parent-1","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"TOOL_OUTPUT"}]}}' \
     '{"type":"stream_event","event":{"type":"message_start","message":{"id":"m2"}}}' \
     '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}' \
     '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"All done."}}}' \
     '{"type":"stream_event","event":{"type":"content_block_stop","index":0}}' \
     '{"type":"assistant","message":{"id":"m2","content":[{"type":"text","text":"All done."}]}}' \
     '{"type":"stream_event","event":{"type":"message_stop"}}' \
-    '{"type":"result","subtype":"success","result":"All done.","total_cost_usd":0.42}'
+    '{"type":"result","subtype":"success","result":"All done.","total_cost_usd":0.42,"usage":{"input_tokens":11,"output_tokens":5,"cache_read_input_tokens":7,"cache_creation_input_tokens":3}}'
 fi
 exit "${FAKE_EXIT:-0}"
 EOF
@@ -2423,8 +2444,10 @@ else
     '{"type":"item.agent_message.delta","item_id":"m1","delta":"Looking "}' \
     '{"type":"item.agent_message.delta","item_id":"m1","delta":"around."}' \
     '{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"Looking around."}}' \
-    '{"type":"item.completed","item":{"id":"c1","type":"command_execution","command":"ls"}}' \
-    '{"type":"item.completed","item":{"id":"m2","type":"agent_message","text":"All set."}}'
+    '{"type":"item.started","item":{"id":"t1","type":"command_execution","command":"ls","status":"in_progress"}}' \
+    '{"type":"item.completed","item":{"id":"t1","type":"command_execution","command":"ls","aggregated_output":"TOOL_OUTPUT","exit_code":0,"status":"completed"}}' \
+    '{"type":"item.completed","item":{"id":"m2","type":"agent_message","text":"All set."}}' \
+    '{"type":"turn.completed","usage":{"input_tokens":11,"output_tokens":5,"cached_input_tokens":7}}'
 fi
 exit "${FAKE_EXIT:-0}"
 EOF
@@ -2432,6 +2455,10 @@ EOF
 cat >"$STREAM_BIN/copilot" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >"$FAKE_LOG"
+case " $* " in
+  *" --output-format json "*) ;;
+  *) printf '%s\n' 'Done.'; exit "${FAKE_EXIT:-0}" ;;
+esac
 if [ "${FAKE_COPILOT_MODE:-deltas}" = message_only ]; then
   printf '%s\n' \
     '{"type":"assistant.reasoning","data":{"content":"SECRET_REASON"}}' \
@@ -2441,12 +2468,14 @@ elif [ "${FAKE_COPILOT_MODE:-deltas}" = refusal ]; then
   exit 1
 else
   printf '%s\n' \
+    '{"type":"session.start","data":{"sessionId":"copilot-fixture","selectedModel":"fixture-model"}}' \
+    '{"type":"session.usage_record","data":{"usage":{"inputTokens":11,"outputTokens":5,"cacheReadTokens":7,"cacheWriteTokens":3}}}' \
     '{"type":"assistant.reasoning_delta","data":{"reasoningId":"r1","deltaContent":"SECRET_THINK"}}' \
     '{"type":"assistant.message_delta","data":{"messageId":"m1","deltaContent":"Inspecting "}}' \
     '{"type":"assistant.message_delta","data":{"messageId":"m1","deltaContent":"repo."}}' \
     '{"type":"assistant.message","data":{"messageId":"m1","content":"Inspecting repo."}}' \
-    '{"type":"tool.execution_start","data":{"toolName":"bash"}}' \
-    '{"type":"tool.execution_complete","data":{"toolName":"bash"}}' \
+    '{"type":"tool.execution_start","data":{"toolCallId":"t1","toolName":"bash","arguments":{"command":"ls"}}}' \
+    '{"type":"tool.execution_complete","data":{"toolCallId":"t1","success":true,"result":{"content":"TOOL_OUTPUT"}}}' \
     '{"type":"assistant.message_delta","data":{"messageId":"m2","deltaContent":"Done."}}' \
     '{"type":"assistant.message","data":{"messageId":"m2","content":"Done."}}'
 fi
@@ -2464,12 +2493,14 @@ printf '%s\n' \
   '{"event":"init","conversation_id":"agy-stream-1","init":{}}' \
   '{"event":"step_update","step_update":{"conversation_id":"agy-stream-1","step_index":0,"state":"DONE","step_type":"user_input"}}' \
   '{"event":"step_update","step_update":{"conversation_id":"agy-stream-1","step_index":1,"state":"ACTIVE","step_type":"thought","thinking_delta":"SECRET_THOUGHT"}}' \
+  '{"event":"step_update","step_update":{"conversation_id":"agy-stream-1","step_index":1,"state":"DONE","step_type":"thought"}}' \
   '{"event":"step_update","step_update":{"conversation_id":"agy-stream-1","step_index":2,"state":"ACTIVE","step_type":"agent_response","text_delta":"Checking "}}' \
   '{"event":"step_update","step_update":{"conversation_id":"agy-stream-1","step_index":2,"state":"DONE","step_type":"agent_response","text_delta":"now."}}' \
-  '{"event":"step_update","step_update":{"conversation_id":"agy-stream-1","step_index":3,"state":"DONE","step_type":"tool_call","text":"TOOL_TRACE"}}' \
+  '{"event":"step_update","step_update":{"conversation_id":"agy-stream-1","step_index":3,"state":"DONE","step_type":"tool_call","tool_call_id":"t1","name":"shell","arguments":{"command":"ls"}}}' \
+  '{"event":"step_update","step_update":{"conversation_id":"agy-stream-1","step_index":3,"state":"DONE","step_type":"tool_result","tool_call_id":"t1","text":"TOOL_OUTPUT"}}' \
   '{"event":"step_update","step_update":{"conversation_id":"agy-stream-1","step_index":4,"state":"ACTIVE","step_type":"agent_response","text_delta":"Finished."}}' \
   '{"event":"step_update","step_update":{"conversation_id":"agy-stream-1","step_index":4,"state":"DONE","step_type":"agent_response","text_delta":"\n"}}' \
-  '{"event":"result","result":{"conversation_id":"agy-stream-1","status":"SUCCESS","response":"Finished.\n","usage":{"total_tokens":4321}}}'
+  '{"event":"result","result":{"conversation_id":"agy-stream-1","status":"SUCCESS","response":"Finished.\n","usage":{"total_tokens":4321,"input_tokens":11,"output_tokens":5,"cache_read_tokens":7}}}'
 exit "${FAKE_EXIT:-0}"
 EOF
 
@@ -2489,9 +2520,10 @@ else
     '{"payload_type":"reasoning.delta","payload":{"delta":"SECRET_REASON"}}' \
     '{"payload_type":"assistant.text.delta","payload":{"delta":"First "}}' \
     '{"payload_type":"assistant.text.delta","payload":{"delta":"thought."}}' \
-    '{"payload_type":"tool.call","payload":{"name":"shell"}}' \
+    '{"payload_type":"tool.call","payload":{"call_id":"t1","name":"shell","arguments":{"command":"ls"}}}' \
+    '{"payload_type":"tool.result","payload":{"call_id":"t1","text":"TOOL_OUTPUT","is_error":false}}' \
     '{"payload_type":"assistant.message","payload":{"text":"Final reply."}}' \
-    '{"payload_type":"run.terminal.completed","payload":{"text":"Final reply."}}'
+    '{"payload_type":"run.terminal.completed","payload":{"text":"Final reply.","usage":{"input_tokens":11,"output_tokens":5,"cached_tokens":7}}}'
 fi
 exit "${FAKE_EXIT:-0}"
 EOF
@@ -2648,6 +2680,10 @@ check "Grok --stream succeeds" test "$status" -eq 0
 check "Grok --stream includes pre-tool narration separated by blank line" \
   equals "$stdout_file" $'Checking the claim.\n\nFINAL ANSWER'
 
+run_command env FAKE_LOG="$LOG" JAMSESSION_CONFIG="$STREAM_EMPTY_CONF" FAKE_GROK_TOOL_BOUNDARY=1 \
+  JAMSESSION_GROK_BIN="$FAKE_BIN/grok" "$ROOT/jamsession" run --stream grok new default high edit 'tool boundary'
+check "Grok --stream preserves boundaries for tool_use and tool_result" equals "$stdout_file" $'A\n\nB'
+
 GROK_STREAM_MARK="$TEMP_ROOT/grok-stream-402"
 run_command env FAKE_LOG="$LOG" JAMSESSION_CONFIG="$STREAM_EMPTY_CONF" FAKE_GROK_402=1 JAMSESSION_GROK_NO_CREDIT_MARK="$GROK_STREAM_MARK" \
   JAMSESSION_GROK_BIN="$FAKE_BIN/grok" \
@@ -2731,6 +2767,160 @@ run_command env FAKE_LOG="$LOG" JAMSESSION_CONFIG="$STREAM_EMPTY_CONF" FAKE_CLAU
 check "a routed streaming provider can run a nested jamsession" test "$status" -eq 0
 check "the nested run uses buffered provider output" contains "$LOG" "--output-format text"
 check "the outer run receives the nested reply" equals "$stdout_file" "NON_STREAM_TEXT"
+
+# --- Structured event transcripts (--events / JAMSESSION_EVENTS) ---------------
+EVENTS_DIR="$TEMP_ROOT/events"
+mkdir -p "$EVENTS_DIR"
+
+run_command env FAKE_LOG="$LOG" JAMSESSION_CONFIG="$STREAM_EMPTY_CONF" JAMSESSION_CLAUDE_BIN="$STREAM_BIN/claude" \
+  "$ROOT/jamsession" run claude new default high read 'no events baseline'
+cp "$stdout_file" "$EVENTS_DIR/claude-without"
+EV="$EVENTS_DIR/claude.jsonl"
+run_command env FAKE_LOG="$LOG" JAMSESSION_CONFIG="$STREAM_EMPTY_CONF" JAMSESSION_CLAUDE_BIN="$STREAM_BIN/claude" \
+  "$ROOT/jamsession" run --events "$EV" claude new default high read 'with events'
+check "Claude buffered stdout is byte-identical with and without events" cmp -s "$EVENTS_DIR/claude-without" "$stdout_file"
+check "Claude events are created and start with session" sh -c "test -s '$EV' && head -n 1 '$EV' | grep -Fq '\"type\":\"session\"'"
+check "Claude event stream reports message, thinking, paired tool ids, parent and usage" python3 - "$EV" <<'PY'
+import json, sys
+records = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+types = [r["type"] for r in records]
+assert types[0] == "session", types
+assert "thinking" in types and "message" in types and "tool_call" in types
+assert "tool_result" in types and "usage" in types
+messages = [r for r in records if r["type"] == "message"]
+assert any(r["text"] == "Checking files." and r.get("parentId") == "parent-1" for r in messages), messages
+assert any(r["text"] == "All done." for r in messages), messages
+assert not any(r["text"] == "Checking " for r in messages), "token deltas leaked into message events"
+call = next(r for r in records if r["type"] == "tool_call")
+result = next(r for r in records if r["type"] == "tool_result")
+assert call["callId"] == result["callId"] == "t1", (call, result)
+assert call["input"] == {"cmd": "ls"}, call
+assert result["isError"] is False and result["text"] == "TOOL_OUTPUT", result
+usage = next(r for r in records if r["type"] == "usage")
+assert (usage["inputTokens"], usage["outputTokens"], usage["cacheReadTokens"],
+        usage["cacheWriteTokens"], usage["costUSD"]) == (11, 5, 7, 3, 0.42), usage
+PY
+
+run_command env FAKE_LOG="$LOG" JAMSESSION_CONFIG="$STREAM_EMPTY_CONF" JAMSESSION_CLAUDE_BIN="$STREAM_BIN/claude" \
+  "$ROOT/jamsession" run --stream claude new default high read 'stream without events'
+cp "$stdout_file" "$EVENTS_DIR/claude-stream-without"
+EV="$EVENTS_DIR/claude-stream.jsonl"
+run_command env FAKE_LOG="$LOG" JAMSESSION_CONFIG="$STREAM_EMPTY_CONF" JAMSESSION_CLAUDE_BIN="$STREAM_BIN/claude" \
+  "$ROOT/jamsession" run --stream --events "$EV" claude new default high read 'stream with events'
+check "Claude stream stdout and exit code are identical with and without events" \
+  sh -c "cmp -s '$EVENTS_DIR/claude-stream-without' '$stdout_file' && [ $status -eq 0 ]"
+
+for provider_spec in \
+  "codex|JAMSESSION_CODEX_BIN|$STREAM_BIN/codex|JAMSESSION_CODEX_CONTROL_SOCKET=$TEMP_ROOT/no-sock|codex|new default high read" \
+  "copilot|JAMSESSION_COPILOT_BIN|$STREAM_BIN/copilot||copilot|new auto default edit" \
+  "antigravity|JAMSESSION_ANTIGRAVITY_BIN|$STREAM_BIN/agy||agy|new default medium edit" \
+  "grok|JAMSESSION_GROK_BIN|$FAKE_BIN/grok|FAKE_GROK_STREAM=1|grok|new default high edit" \
+  "muse|JAMSESSION_MUSE_BIN|$STREAM_BIN/muse||muse|new muse-model medium read"; do
+  IFS='|' read -r provider variable binary extra tag args <<EOF
+$provider_spec
+EOF
+  read -r -a provider_args <<<"$args"
+  for mode in buffered stream; do
+    stream_args=()
+    if [ "$mode" = stream ]; then stream_args=(--stream); fi
+    run_command env "FAKE_LOG=$LOG" "JAMSESSION_CONFIG=$STREAM_EMPTY_CONF" "$variable=$binary" ${extra:+"$extra"} \
+      "$ROOT/jamsession" run ${stream_args[@]+"${stream_args[@]}"} "$provider" "${provider_args[@]}" 'events compare'
+    baseline_status="$status"
+    cp "$stdout_file" "$EVENTS_DIR/$tag-without"
+    EV="$EVENTS_DIR/$tag.$mode.jsonl"
+    run_command env "FAKE_LOG=$LOG" "JAMSESSION_CONFIG=$STREAM_EMPTY_CONF" "$variable=$binary" ${extra:+"$extra"} \
+      "$ROOT/jamsession" run ${stream_args[@]+"${stream_args[@]}"} --events "$EV" "$provider" "${provider_args[@]}" 'events compare'
+    check "$tag $mode stdout matches with events" cmp -s "$EVENTS_DIR/$tag-without" "$stdout_file"
+    check "$tag $mode status matches with events" test "$status" -eq "$baseline_status"
+  done
+  check "$tag records session, completed blocks, paired tool IDs and usage" python3 - "$EV" "$tag" <<'PY'
+import json, sys
+records = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+assert records and records[0]["type"] == "session", records[:2]
+assert any(r["type"] == "message" for r in records), records
+if sys.argv[2] == "muse":
+    assert [r["text"] for r in records if r["type"] == "message"] == ["First thought.", "Final reply."], records
+assert sum(r["type"] == "thinking" for r in records) == 1, records
+call, = [r for r in records if r["type"] == "tool_call"]
+result, = [r for r in records if r["type"] == "tool_result"]
+assert call["callId"] == result["callId"] == "t1", (call, result)
+assert call["input"] == {"command": "ls"}, call
+assert not result["isError"] and result["text"] == "TOOL_OUTPUT", result
+usage, = [r for r in records if r["type"] == "usage"]
+assert (usage["inputTokens"], usage["outputTokens"], usage["cacheReadTokens"]) == (11, 5, 7), usage
+assert all("ts" in r and "type" in r for r in records)
+PY
+done
+
+EV="$EVENTS_DIR/devin.jsonl"
+rm -f "$EVENTS_DIR/devin-state"
+run_command env FAKE_LOG="$LOG" JAMSESSION_CONFIG="$STREAM_EMPTY_CONF" FAKE_DEVIN_STATE="$EVENTS_DIR/devin-state" \
+  JAMSESSION_DEVIN_AUTOMATION=0 JAMSESSION_DEVIN_BIN="$FAKE_BIN/devin" \
+  "$ROOT/jamsession" run --stream --events "$EV" devin new grok-4.6 high edit 'devin event'
+check "Devin emits a session, raw stdout and one final message" python3 - "$EV" <<'PY'
+import json, sys
+records = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+assert any(r["type"] == "raw" and r["stream"] == "stdout" and r["line"] == "DEVIN_RESULT" for r in records), records
+messages = [r for r in records if r["type"] == "message"]
+assert len(messages) == 1 and messages[0]["text"].strip() == "DEVIN_RESULT", messages
+assert [r["type"] for r in records] == ["session", "raw", "message"], records
+PY
+
+EV="$EVENTS_DIR/cursor.jsonl"
+run_command env FAKE_LOG="$LOG" JAMSESSION_CONFIG="$STREAM_EMPTY_CONF" JAMSESSION_CURSOR_BIN="$FAKE_BIN/cursor-agent" \
+  "$ROOT/jamsession" run --events "$EV" cursor new cursor-model high read 'cursor event'
+check "Cursor events emit one final message" python3 - "$EV" <<'PY'
+import json, sys
+records = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+assert [r["type"] for r in records].count("message") == 1, records
+assert records[-1]["text"].startswith("CURSOR_RESULT"), records
+PY
+
+EV_ENV="$EVENTS_DIR/env.jsonl"; EV_FLAG="$EVENTS_DIR/flag.jsonl"; rm -f "$EV_ENV" "$EV_FLAG"
+run_command env FAKE_LOG="$LOG" JAMSESSION_CONFIG="$STREAM_EMPTY_CONF" JAMSESSION_EVENTS="$EV_ENV" JAMSESSION_CLAUDE_BIN="$STREAM_BIN/claude" \
+  "$ROOT/jamsession" run --events "$EV_FLAG" claude new default high read 'flag wins'
+check "run --events wins over JAMSESSION_EVENTS" sh -c "test -s '$EV_FLAG' && test ! -e '$EV_ENV'"
+
+NOT_A_DIR="$EVENTS_DIR/not-a-dir"; printf 'x' >"$NOT_A_DIR"
+run_command env FAKE_LOG="$LOG" JAMSESSION_CONFIG="$STREAM_EMPTY_CONF" JAMSESSION_CLAUDE_BIN="$STREAM_BIN/claude" \
+  "$ROOT/jamsession" run --events "$NOT_A_DIR/child.jsonl" claude new default high read 'unwritable events'
+check "an unwritable events destination warns and the run succeeds" \
+  sh -c "[ $status -eq 0 ] && grep -Fq 'warning: cannot write events' '$stderr_file' && cmp -s '$stdout_file' '$EVENTS_DIR/claude-without'"
+
+EV="$EVENTS_DIR/unknown.jsonl"
+run_command env FAKE_LOG="$LOG" JAMSESSION_CONFIG="$STREAM_EMPTY_CONF" FAKE_CLAUDE_MODE=unknown JAMSESSION_CLAUDE_BIN="$STREAM_BIN/claude" \
+  "$ROOT/jamsession" run --events "$EV" claude new default high read 'unknown lines'
+check "unknown and partial provider lines become raw events without replacing stdout" python3 - "$EV" "$stdout_file" <<'PY'
+import json, sys
+records = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+raw = [r["line"] for r in records if r["type"] == "raw" and r["stream"] == "stdout"]
+assert '{"type":"mystery","mystery":1}' in raw, raw
+assert "not json at all" in raw, raw
+assert '{"type":"partial"' in raw, raw
+assert any(r["type"] == "message" and r["text"] == "KNOWN_TEXT" for r in records), records
+assert open(sys.argv[2], encoding="utf-8").read() == "KNOWN_TEXT\n", open(sys.argv[2]).read()
+PY
+
+EV="$EVENTS_DIR/nested.jsonl"
+run_command env FAKE_LOG="$LOG" JAMSESSION_CONFIG="$STREAM_EMPTY_CONF" FAKE_CLAUDE_MODE=nested \
+  JAMSESSION_GROUPS="$STREAM_GROUPS" JAMSESSION_ROUTES="$STREAM_ROUTES" JAMSESSION_CLAUDE_BIN="$STREAM_BIN/claude" \
+  "$ROOT/jamsession" run --events "$EV" --route quick new read 'outer event run'
+check "nested jamsession runs strip every event variable" test "$status" -eq 0
+check "the parent still owns its event transcript" test -s "$EV"
+
+EV="$EVENTS_DIR/resume.jsonl"; rm -f "$EV"
+run_command env FAKE_LOG="$LOG" FAKE_CLAUDE_MODE=text_only JAMSESSION_STREAM=1 JAMSESSION_EVENTS="$EV" \
+  JAMSESSION_CONFIG="$STREAM_ON_CONF" JAMSESSION_CLAUDE_BIN="$STREAM_BIN/claude" \
+  "$ROOT/jamsession" message claude target-sess 'hello' --resume-with default high read
+check "message --resume-with strips the event setting" sh -c "[ $status -eq 0 ] && test ! -e '$EV' && grep -Fq -- '--output-format text' '$LOG'"
+
+EV="$EVENTS_DIR/refusal.jsonl"
+run_command env FAKE_LOG="$LOG" JAMSESSION_CONFIG="$STREAM_EMPTY_CONF" FAKE_CLAUDE_MODE=auth_error JAMSESSION_CLAUDE_BIN="$STREAM_BIN/claude" \
+  "$ROOT/jamsession" run --events "$EV" claude new default high read 'event refusal'
+check "Claude refusal keeps exit 75 and records an error event" \
+  sh -c "[ $status -eq 75 ] && python3 -c 'import json,sys; r=[json.loads(l) for l in open(sys.argv[1]) if l.strip()]; assert any(x[\"type\"]==\"error\" for x in r)' '$EV'"
+
+check "event writers and ordered failover attempts" python3 "$ROOT/tests/test_events.py"
 
 check "Codex native control delivery and resume contracts" python3 "$ROOT/tests/test_codex_control.py"
 check "Codex launch settings preserve native configuration" python3 "$ROOT/tests/test_codex_launch_settings.py"

@@ -180,13 +180,15 @@ run_agent() {
   jamsession_validate_run "$@"
   jamsession_require_binary
 
-  local model status before after new_ids session_id lock_pid precreated mark since
+  local model status before after new_ids session_id="" lock_pid precreated mark since
   local -a args
   precreated=""
   mark="$DEVIN_EXHAUSTED_DIR/devin-exhausted-$(printf '%s' "$JAMSESSION_MODEL" | tr -c 'A-Za-z0-9._-' '_')"
   since="$(head -n 1 "$mark" 2>/dev/null)"
   if [[ "$since" =~ ^[0-9]+$ ]] && [ $(( $(date +%s) - since )) -lt "$DEVIN_EXHAUSTED_HOLD" ]; then
     printf 'refusal: limit: Devin %s quota exhausted (remembered; retried after an hour)\n' "$JAMSESSION_MODEL" >&2
+    jamsession_event session '' sessionId="$JAMSESSION_SESSION" model="$JAMSESSION_MODEL"
+    jamsession_event error "Devin $JAMSESSION_MODEL quota exhausted (remembered; retried after an hour)"
     exit "$JAMSESSION_REFUSAL_STATUS"
   fi
   model="$(resolve_model "$JAMSESSION_MODEL" "$JAMSESSION_EFFORT")" || exit $?
@@ -217,14 +219,15 @@ run_agent() {
   args+=(-- "$JAMSESSION_PROMPT")
 
   jamsession_make_temp_dir
+  jamsession_event session '' sessionId="$session_id" model="$JAMSESSION_MODEL"
   status=0
   if jamsession_streaming; then
-    (cd "$JAMSESSION_CWD" && "$JAMSESSION_PROVIDER_BIN" "${args[@]}" </dev/null \
-      2>"$JAMSESSION_TEMP_DIR/err") | tee "$JAMSESSION_TEMP_DIR/out"
+    (cd "$JAMSESSION_CWD" && jamsession_run_provider "$JAMSESSION_TEMP_DIR/err" raw \
+      "$JAMSESSION_PROVIDER_BIN" "${args[@]}" </dev/null) | tee "$JAMSESSION_TEMP_DIR/out"
     status=${PIPESTATUS[0]}
   else
-    (cd "$JAMSESSION_CWD" && "$JAMSESSION_PROVIDER_BIN" "${args[@]}" </dev/null \
-      >"$JAMSESSION_TEMP_DIR/out" 2>"$JAMSESSION_TEMP_DIR/err") || status=$?
+    (cd "$JAMSESSION_CWD" && jamsession_run_provider "$JAMSESSION_TEMP_DIR/err" raw \
+      "$JAMSESSION_PROVIDER_BIN" "${args[@]}" </dev/null >"$JAMSESSION_TEMP_DIR/out") || status=$?
     cat "$JAMSESSION_TEMP_DIR/out"
   fi
   cat "$JAMSESSION_TEMP_DIR/err" >&2
@@ -234,6 +237,9 @@ run_agent() {
     mkdir -p "$DEVIN_EXHAUSTED_DIR" && date +%s >"$mark"
   elif [ "$status" -eq 0 ]; then
     rm -f "$mark"
+  fi
+  if [ -s "$JAMSESSION_TEMP_DIR/out" ]; then
+    jamsession_event_reply <"$JAMSESSION_TEMP_DIR/out"
   fi
   status="$(jamsession_refusal_status "$status" "$JAMSESSION_TEMP_DIR/out" "$JAMSESSION_TEMP_DIR/err")"
   if [ -n "$precreated" ]; then

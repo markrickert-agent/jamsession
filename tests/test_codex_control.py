@@ -210,7 +210,8 @@ class ControlTests(unittest.TestCase):
                         JAMSESSION_PYTHON_BIN=sys.executable, JAMSESSION_CODEX_SANDBOX="on",
                         FAKE_LOG=str(self.path / "cli-calls"))
         for key in ("JAMSESSION_HOME", "JAMSESSION_ADAPTER_DIR", "JAMSESSION_PROMPT_LITERAL",
-                    "JAMSESSION_STREAM", "JAMSESSION_STREAM_CLI"):
+                    "JAMSESSION_STREAM", "JAMSESSION_STREAM_CLI", "JAMSESSION_EVENTS",
+                    "JAMSESSION_EVENTS_PATH", "JAMSESSION_EVENTS_CLI", "JAMSESSION_EVENTS_APPEND"):
             self.env.pop(key, None)
 
     def tearDown(self):
@@ -917,6 +918,29 @@ class ControlTests(unittest.TestCase):
                 result = self.cli("run", "--stream", "codex", "fixture", "model", "high", "read", "continue")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout, "Checking.\n\nDone.\n")
+
+    def test_events_do_not_change_buffered_control_stdout_and_record_ids(self):
+        self.peer.stream_events = [
+            {"method": "item/agentMessage/delta", "params": {
+                "threadId": "fixture", "turnId": "t1", "itemId": "m1", "delta": "FINAL",
+            }},
+            {"method": "item/completed", "params": {
+                "threadId": "fixture", "turnId": "t1", "item": {
+                    "id": "m1", "type": "agentMessage", "phase": "final_answer", "text": "FINAL",
+                },
+            }},
+        ]
+        events = self.path / "events.jsonl"
+        without = self.cli("run", "codex", "fixture", "model", "high", "read", "continue")
+        with_events = self.cli("run", "--events", str(events),
+                               "codex", "fixture", "model", "high", "read", "continue")
+        self.assertEqual(without.returncode, with_events.returncode)
+        self.assertEqual(without.stdout, with_events.stdout)
+        records = [json.loads(line) for line in events.read_text().splitlines()]
+        self.assertEqual(records[0]["type"], "session")
+        self.assertEqual(records[0]["sessionId"], "fixture")
+        self.assertEqual(records[1]["type"], "message")
+        self.assertEqual(records[1]["text"], "FINAL")
 
     def test_streaming_control_starts_daemon_without_stream_flags(self):
         self.env.pop("JAMSESSION_CODEX_CONTROL_SOCKET")

@@ -152,6 +152,7 @@ fetch models.toml models.toml
 fetch groups.toml groups.toml
 fetch adapters/_jamsession_adapter_common adapters/_jamsession_adapter_common
 fetch adapters/_jamsession_stream.py adapters/_jamsession_stream.py
+fetch adapters/_jamsession_events.py adapters/_jamsession_events.py
 fetch adapters/_jamsession_devin_acp.py adapters/_jamsession_devin_acp.py
 fetch adapters/_jamsession_codex_control.py adapters/_jamsession_codex_control.py
 for provider in $PROVIDERS; do
@@ -228,6 +229,7 @@ rm -f "$INSTALL_ROOT/tiers.toml"  # replaced by models.toml and the tiers in gro
 install_file groups.toml "$INSTALL_ROOT/groups.toml" 644
 install_file adapters/_jamsession_adapter_common "$ADAPTER_DIR/_jamsession_adapter_common" 644
 install_file adapters/_jamsession_stream.py "$ADAPTER_DIR/_jamsession_stream.py" 644
+install_file adapters/_jamsession_events.py "$ADAPTER_DIR/_jamsession_events.py" 644
 install_file adapters/_jamsession_devin_acp.py "$ADAPTER_DIR/_jamsession_devin_acp.py" 644
 install_file adapters/_jamsession_codex_control.py "$ADAPTER_DIR/_jamsession_codex_control.py" 644
 for provider in $PROVIDERS; do

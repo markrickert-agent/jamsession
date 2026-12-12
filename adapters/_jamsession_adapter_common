@@ -4,6 +4,7 @@
 # need to source this file; `jamsession make-adapter` creates a standalone script.
 
 jamsession_adapter_setup() {
+  local events_path="${JAMSESSION_EVENTS_PATH:-}"
   JAMSESSION_PROVIDER="$1"
   JAMSESSION_DEFAULT_BIN="$2"
   JAMSESSION_BIN_VARIABLE="$3"
@@ -22,7 +23,18 @@ jamsession_adapter_setup() {
   # An explicit CLI --stream flag wins over JAMSESSION_STREAM in jamsession.conf.
   [ "${JAMSESSION_STREAM_CLI:-0}" != 1 ] || JAMSESSION_STREAM_ACTIVE=1
   export -n JAMSESSION_STREAM_ACTIVE
-  unset JAMSESSION_STREAM JAMSESSION_STREAM_CLI
+
+  JAMSESSION_EVENTS_ACTIVE="$events_path"
+  export -n JAMSESSION_EVENTS_ACTIVE
+  # A provider-launched Jam Session command can choose its own event file.
+  [ -z "$events_path" ] || export JAMSESSION_PROVIDER_CHILD=1
+  unset JAMSESSION_EVENTS JAMSESSION_EVENTS_PATH JAMSESSION_FAILOVER_STEP \
+    JAMSESSION_EVENT_SESSION_MARKER JAMSESSION_STREAM JAMSESSION_STREAM_CLI
+  if [ -n "$JAMSESSION_EVENTS_ACTIVE" ] && \
+    { [ ! -f "$ADAPTER_DIR/_jamsession_events.py" ] || ! command -v "${JAMSESSION_PYTHON_BIN:-python3}" >/dev/null 2>&1; }; then
+    printf 'warning: writing events needs Python 3 and the installed event helper\n' >&2
+    JAMSESSION_EVENTS_ACTIVE=""
+  fi
 }
 
 jamsession_streaming() {
@@ -32,6 +44,37 @@ jamsession_streaming() {
 jamsession_json_streaming() {
   jamsession_streaming && [ -f "$ADAPTER_DIR/_jamsession_stream.py" ]
 }
+
+jamsession_events_enabled() {
+  [ -n "$JAMSESSION_EVENTS_ACTIVE" ]
+}
+
+jamsession_event() {
+  jamsession_events_enabled || return 0
+  JAMSESSION_EVENT_SESSION_MARKER="${JAMSESSION_TEMP_DIR:+$JAMSESSION_TEMP_DIR/events.ready}" \
+    "${JAMSESSION_PYTHON_BIN:-python3}" "$ADAPTER_DIR/_jamsession_events.py" \
+    emit "$JAMSESSION_EVENTS_ACTIVE" "$@" || true
+}
+
+jamsession_event_reply() {
+  jamsession_events_enabled || return 0
+  "${JAMSESSION_PYTHON_BIN:-python3}" "$ADAPTER_DIR/_jamsession_events.py" \
+    reply "$JAMSESSION_EVENTS_ACTIVE" || true
+}
+
+# Preserve stderr for the adapter's diagnostics and refusal classification.
+jamsession_run_provider() {
+  local stderr_path="$1" stdout_mode="$2"
+  shift 2
+  if jamsession_events_enabled; then
+    "${JAMSESSION_PYTHON_BIN:-python3}" "$ADAPTER_DIR/_jamsession_events.py" capture \
+      "$JAMSESSION_EVENTS_ACTIVE" "$stderr_path" "$JAMSESSION_TEMP_DIR/events.ready" "$stdout_mode" \
+      "${session_id:-$JAMSESSION_SESSION}" "$JAMSESSION_MODEL" "$@"
+  else
+    "$@" 2>"$stderr_path"
+  fi
+}
+
 
 # A named account's env wins over jamsession.conf, and credentials the launcher
 # dropped (JAMSESSION_AUTH_UNSET) stay dropped even if the config exports them.
@@ -233,6 +276,7 @@ jamsession_resume_message() {
   # Do not reinterpret a literal dash or strip literal trailing newlines.
   local JAMSESSION_PROMPT_LITERAL=1
   local JAMSESSION_STREAM_ACTIVE=0
+  local JAMSESSION_EVENTS_ACTIVE=""
   run_agent "$JAMSESSION_MESSAGE_SESSION" "$JAMSESSION_MESSAGE_MODEL" \
     "$JAMSESSION_MESSAGE_EFFORT" "$JAMSESSION_MESSAGE_ACCESS" "$JAMSESSION_PROMPT"
 }
@@ -327,9 +371,19 @@ jamsession_refusal_status() {
   elif evidence="$(printf '%s\n' "$text" | grep -Ei -m 1 -- "$JAMSESSION_REFUSAL_AUTH")"; then
     kind=auth
   else
+    if [ "$status" -ne 0 ] && jamsession_events_enabled; then
+      evidence="$(printf '%s\n' "$text" | grep -m 1 '[^[:space:]]' | cut -c 1-200)"
+      if [ "$status" -eq "$JAMSESSION_REFUSAL_STATUS" ]; then
+        jamsession_event error "provider refused: ${evidence:-exit status $status}"
+      else
+        jamsession_event error "provider exited with status $status: ${evidence:-no diagnostic}"
+      fi
+    fi
     printf '%s\n' "$status"
     return
   fi
-  printf 'refusal: %s: %s\n' "$kind" "$(printf '%s' "$evidence" | cut -c 1-200)" >&2
+  evidence="$(printf '%s' "$evidence" | cut -c 1-200)"
+  printf 'refusal: %s: %s\n' "$kind" "$evidence" >&2
+  jamsession_event error "refusal: $kind: $evidence"
   printf '%s\n' "$JAMSESSION_REFUSAL_STATUS"
 }

@@ -107,12 +107,13 @@ for m in json.load(sys.stdin).get("models", []):
 }
 
 stream_codex_output() {
-  local events_path="$1" streamed_path="$2"
-  "${JAMSESSION_PYTHON_BIN:-python3}" -u -c '
+  JAMSESSION_EVENT_SESSION_MARKER="$JAMSESSION_TEMP_DIR/events.ready" \
+    "${JAMSESSION_PYTHON_BIN:-python3}" -u -c '
 import json, sys
+from pathlib import Path
 
 sys.path.insert(0, sys.argv.pop(1))
-from _jamsession_stream import StreamEmitter
+from _jamsession_stream import StreamEmitter, open_events
 
 def item_text(item):
     t = item.get("text")
@@ -130,37 +131,53 @@ def item_text(item):
     return ""
 
 def main():
-    events_path, streamed_path = sys.argv[1:3]
+    events_path, streamed_path, last_path, event_path, visible, session_id, model = sys.argv[1:]
     printed_session = False
     saw_delta = False
     delta_ids = set()
+    event_writer = open_events(event_path, session_id, model)
+    if event_writer is not None:
+        from _jamsession_codex_control import codex_text, record_codex_tool, record_codex_usage
+    calls = set()
+    visible = visible == "1"
 
     with open(events_path, "w", encoding="utf-8") as ev_f, \
          open(streamed_path, "w", encoding="utf-8") as st_f:
-        emitter = StreamEmitter(st_f)
+        emitter = StreamEmitter(st_f, events=event_writer, visible=visible)
+
+        def raw(line, parent_id=None):
+            if event_writer is not None:
+                event_writer.raw("stdout", line.rstrip("\n"), parent_id=parent_id)
 
         for line in sys.stdin:
             ev_f.write(line)
             ev_f.flush()
             stripped = line.strip()
             if not stripped.startswith("{"):
+                raw(line)
                 continue
             try:
                 obj = json.loads(stripped)
             except ValueError:
+                raw(line)
                 continue
             if not isinstance(obj, dict):
+                raw(line)
                 continue
             etype = obj.get("type")
             if etype == "thread.started" and not printed_session:
                 tid = obj.get("thread_id")
                 if isinstance(tid, str) and tid:
-                    sys.stderr.write(f"session: {tid}\n")
-                    sys.stderr.flush()
+                    if visible or set(obj) == {"thread_id", "type"}:
+                        sys.stderr.write(f"session: {tid}\n")
+                        sys.stderr.flush()
                     printed_session = True
+                    if event_writer is not None:
+                        event_writer.session(tid, obj.get("model"))
             elif etype in ("item.agent_message.delta", "item.agentMessage.delta", "agent_message.delta", "item.delta"):
                 itype = obj.get("item_type")
                 if itype and itype not in ("agent_message", "agentMessage"):
+                    raw(line)
                     continue
                 if obj.get("phase") == "commentary":
                     continue
@@ -182,27 +199,66 @@ def main():
                 item = obj.get("item")
                 if isinstance(item, dict) and item.get("type") not in ("agent_message", "agentMessage"):
                     emitter.boundary()
+                    if event_writer is not None:
+                        record_codex_tool(event_writer, item, calls, False)
+                elif not isinstance(item, dict):
+                    raw(line)
             elif etype == "item.completed":
                 item = obj.get("item")
                 if not isinstance(item, dict):
+                    raw(line)
                     continue
                 itype = item.get("type")
+                iid = item.get("id") or obj.get("item_id")
+                parent_id = item.get("parent_tool_use_id") or obj.get("parent_tool_use_id")
                 if itype in ("agent_message", "agentMessage"):
-                    iid = item.get("id") or obj.get("item_id")
                     already = (iid and iid in delta_ids) or saw_delta
-                    if not already:
-                        text = item_text(item)
+                    text = item_text(item)
+                    if not already and text:
+                        emitter.emit(text)
+                    if text:
+                        emitter.message(text, parent_id)
+                    emitter.boundary()
+                    saw_delta = False
+                elif itype in ("reasoning", "thinking"):
+                    if event_writer is not None:
+                        text = codex_text(item)
                         if text:
-                            emitter.emit(text)
+                            emitter.thinking(text, parent_id)
+                        else:
+                            raw(line, parent_id)
                     emitter.boundary()
                     saw_delta = False
                 else:
+                    if event_writer is not None and not record_codex_tool(event_writer, item, calls, True):
+                        raw(line, parent_id)
                     emitter.boundary()
                     saw_delta = False
+            elif etype == "turn.completed":
+                if event_writer is not None:
+                    record_codex_usage(event_writer, obj.get("usage"))
+            elif etype in ("error", "turn.failed"):
+                message = obj.get("message") or obj.get("error")
+                if isinstance(message, dict):
+                    message = message.get("message") or json.dumps(message)
+                if isinstance(message, str) and message and event_writer is not None:
+                    event_writer.error(message)
+                else:
+                    raw(line)
+            elif etype in ("turn.started", "thread.started"):
+                pass
+            else:
+                raw(line)
         emitter.finish()
+    if event_writer is not None:
+        event_writer.session()
+        if not event_writer.messages:
+            reply = Path(last_path).read_text(encoding="utf-8", errors="replace")
+            if reply:
+                event_writer.message(reply)
 
 main()
-' "$ADAPTER_DIR" "$events_path" "$streamed_path"
+' "$ADAPTER_DIR" "$@"
 }
 
 run_agent() {
@@ -240,7 +296,7 @@ run_agent() {
     export JAMSESSION_CODEX_CONTROL_SOCKET JAMSESSION_CWD
     printf '%s' "$JAMSESSION_PROMPT" | (
       if jamsession_json_streaming; then export JAMSESSION_STREAM=1; fi
-      exec "$python_bin" "$ADAPTER_DIR/_jamsession_codex_control.py" \
+      JAMSESSION_CONTROL_EVENTS="$JAMSESSION_EVENTS_ACTIVE" exec "$python_bin" "$ADAPTER_DIR/_jamsession_codex_control.py" \
         "$JAMSESSION_PROVIDER_BIN" run "$JAMSESSION_SESSION" "$JAMSESSION_MODEL" \
         "$JAMSESSION_EFFORT" "$JAMSESSION_ACCESS"
     ) || control_status=$?
@@ -296,10 +352,11 @@ run_agent() {
   fi
 
   status=0
-  if jamsession_json_streaming && command -v "${JAMSESSION_PYTHON_BIN:-python3}" >/dev/null 2>&1; then
-    streaming=1
-    (cd "$JAMSESSION_CWD" && "$JAMSESSION_PROVIDER_BIN" "${command_args[@]}" </dev/null 2>"$temp_error") \
-      | stream_codex_output "$temp_events" "$temp_streamed"
+  if { jamsession_json_streaming || jamsession_events_enabled; } && command -v "${JAMSESSION_PYTHON_BIN:-python3}" >/dev/null 2>&1; then
+    if jamsession_json_streaming; then streaming=1; fi
+    (cd "$JAMSESSION_CWD" && jamsession_run_provider "$temp_error" structured "$JAMSESSION_PROVIDER_BIN" "${command_args[@]}" </dev/null) \
+      | stream_codex_output "$temp_events" "$temp_streamed" "$temp_last" "$JAMSESSION_EVENTS_ACTIVE" \
+          "$streaming" "$JAMSESSION_SESSION" "$JAMSESSION_MODEL"
     status=${PIPESTATUS[0]}
   else
     # Retain native events for the existing failure guards, but publish the native
@@ -324,7 +381,7 @@ run_agent() {
     queue_busy_run cli
     exit $?
   fi
-  [ ! -s "$temp_error" ] || cat "$temp_error" >&2
+  cat "$temp_error" >&2
 
   session_id=""
   while IFS= read -r line; do

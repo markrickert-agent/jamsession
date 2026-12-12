@@ -21,6 +21,7 @@ JAMSESSION_SKILL_DIR="${JAMSESSION_SKILL_DIR:-$HOME/.agents/skills}"
 JAMSESSION_CLI="$SCRIPT_DIR/$(basename "${BASH_SOURCE[0]}")"
 export JAMSESSION_HOME JAMSESSION_ADAPTER_DIR JAMSESSION_CONFIG JAMSESSION_SKILL_DIR JAMSESSION_CLI
 
+EVENTS_ENV="${JAMSESSION_EVENTS:-}"
 if [ -f "$JAMSESSION_CONFIG" ]; then
   # The config is intentionally a user-owned shell file.
   # shellcheck source=/dev/null
@@ -39,6 +40,9 @@ fi
 if [ -n "${JAMSESSION_STREAM:-}" ]; then
   export JAMSESSION_STREAM
 fi
+# Keep the event path only for a failover attempt launched by this command.
+FAILOVER_EVENTS="${JAMSESSION_EVENTS_PATH:-}"
+unset JAMSESSION_EVENTS_PATH
 export JAMSESSION_CODEX_BIN JAMSESSION_CLAUDE_BIN JAMSESSION_CURSOR_BIN \
   JAMSESSION_GROK_BIN JAMSESSION_COPILOT_BIN JAMSESSION_DEVIN_BIN JAMSESSION_MUSE_BIN \
   JAMSESSION_ANTIGRAVITY_BIN
@@ -50,10 +54,10 @@ usage() {
 jamsession — one small interface for coding-agent CLIs
 
 Usage:
-  jamsession run [--stream] [--worksheet <path>] <provider[:account]> <new|session> <model> <effort> <read|edit> <prompt>
-  jamsession run [--stream] --failover [--allow-lower | --lowest-tier <tier>] [--min-usage <percent>] <provider[:account]> <new|session> <model> <effort> <read|edit> <prompt>
-  jamsession run [--stream] [--allow-lower | --lowest-tier <tier>] [--avoid=<family,...>] <tier> <new|session> <read|edit> <prompt>
-  jamsession run [--stream] --route <name> <new|session> <read|edit> <prompt>
+  jamsession run [--stream] [--events <path>] [--worksheet <path>] <provider[:account]> <new|session> <model> <effort> <read|edit> <prompt>
+  jamsession run [--stream] [--events <path>] --failover [--allow-lower | --lowest-tier <tier>] [--min-usage <percent>] <provider[:account]> <new|session> <model> <effort> <read|edit> <prompt>
+  jamsession run [--stream] [--events <path>] [--allow-lower | --lowest-tier <tier>] [--avoid=<family,...>] <tier> <new|session> <read|edit> <prompt>
+  jamsession run [--stream] [--events <path>] --route <name> <new|session> <read|edit> <prompt>
   jamsession route <name> [--json]
   jamsession tiers [<provider> <model> <effort>] [--allow-lower] [--json]
   jamsession message [--worksheet <path>] <provider[:account]> <session> <text> [--resume-with <model> <effort> <read|edit>]
@@ -581,6 +585,7 @@ init_config() {
     cat >"$JAMSESSION_CONFIG" <<'EOF'
 # Jam Session configuration. This file is sourced as shell code.
 # Keep it owned by you and do not make it writable by other users.
+# JAMSESSION_EVENTS=/path/to/events.jsonl  # Event transcript for each run
 
 EOF
     printf 'Created %s\n' "$JAMSESSION_CONFIG"
@@ -1263,6 +1268,7 @@ discover without replacing existing values. Supported overrides:
   JAMSESSION_MUSE_BIN=/path/to/muse
   JAMSESSION_ANTIGRAVITY_BIN=/path/to/agy
   JAMSESSION_STREAM=1
+  JAMSESSION_EVENTS=/path/to/events.jsonl
 
 Custom adapters belong in: $JAMSESSION_ADAPTER_DIR
 
@@ -1358,7 +1364,7 @@ EOF
       ;;
     run)
       cat <<'EOF'
-Usage: jamsession run [--stream] [--worksheet <path>] <provider[:account]> <new|session> <model> <effort> <read|edit> <prompt>
+Usage: jamsession run [--stream] [--events <path>] [--worksheet <path>] <provider[:account]> <new|session> <model> <effort> <read|edit> <prompt>
 
 Use `new` to create a session or pass an exact provider-native session ID to
 resume. Use `default` to let the provider choose its model or effort. A model
@@ -1426,7 +1432,28 @@ where the harness exposes structured events; Devin passes raw output through.
 In failover mode, streaming still fails over when a refusal happens before any
 stdout bytes are emitted, and stops if a provider fails after output has already
 streamed.
-Cursor does not support streaming and warns before outputting at end of turn.
+`--events <path>` (or `JAMSESSION_EVENTS=<path>`, with the flag winning) writes
+a separate UTF-8 JSON Lines transcript for every run form, including runs with
+--stream and --worksheet. Stdout keeps its normal buffered or streamed reply.
+Create the parent directory before the run. Jam Session creates or truncates the
+file once, then flushes each complete line as it arrives. Write failures warn on
+stderr and the run continues. Each failover attempt starts with `session`, with
+`sessionId` and `model` when known. Each refusal ends with `error`.
+
+Every event has `type` and an ISO-8601 UTC `ts`. `message` and `thinking` carry
+completed blocks in `text`. `tool_call` carries `callId`, `name`, and original
+JSON `input`. `tool_result` carries the matching `callId`, `isError`, and `text`.
+`usage` carries available inputTokens, outputTokens, cacheReadTokens,
+cacheWriteTokens, and costUSD. `status` and `error` carry `text`. `raw` carries
+an unclassified or partial `line` and its `stream` (stdout or stderr). Delegated
+events include `parentId` when supplied by the provider. The caller assigns
+sequence, run, and task IDs. Provider children and `message --resume-with`
+receive no inherited event path.
+
+Claude Code, Codex (CLI and control resume), Copilot, Antigravity, Grok, and Muse
+map structured messages, reasoning, tools, and usage where exposed. Devin
+records raw stdout and one final message. Cursor records one decoded final
+message. See the README for per-adapter coverage and session ID availability.
 EOF
       ;;
     inbox)
@@ -1707,6 +1734,12 @@ doctor_provider() {
   [ "$failures" -eq 0 ] || return "$failures"
 }
 
+# A nested run or --resume-with child must not inherit the parent's event path.
+# Only the run branch below re-exports a resolved path.
+EVENTS_CONFIG="${EVENTS_ENV:-${JAMSESSION_EVENTS:-}}"
+if [ "${JAMSESSION_PROVIDER_CHILD:-0}" = 1 ]; then EVENTS_CONFIG="$EVENTS_ENV"; fi
+unset JAMSESSION_EVENTS
+
 case "$command_name" in
   inbox)
     inbox_command "$@"
@@ -1745,10 +1778,15 @@ case "$command_name" in
   run)
     WORKSHEET=""
     STREAM=0
+    EVENTS="${EVENTS_CONFIG:-}"
+    [ "${JAMSESSION_FAILOVER_STEP:-0}" != 1 ] || EVENTS="$FAILOVER_EVENTS"
     failover_args=()
     while [ $# -gt 0 ]; do
       case "$1" in
         --stream) STREAM=1; shift ;;
+        --events)
+          [ $# -ge 2 ] && [ -n "$2" ] || die "--events needs a path"
+          EVENTS="$2"; shift 2 ;;
         --worksheet) worksheet_path "${2:-}"; shift 2 ;;
         --failover|--allow-lower|--avoid=*) failover_args+=("$1"); shift ;;
         --min-usage|--route|--lowest-tier|--avoid)
@@ -1759,6 +1797,14 @@ case "$command_name" in
     done
     if [ "$STREAM" -eq 1 ]; then
       export JAMSESSION_STREAM=1 JAMSESSION_STREAM_CLI=1
+    fi
+    if [ -n "$EVENTS" ]; then
+      case "$EVENTS" in /*) ;; *) EVENTS="$PWD/$EVENTS" ;; esac
+      if [ "${JAMSESSION_FAILOVER_STEP:-0}" = 1 ] || { : >"$EVENTS"; } 2>/dev/null; then
+        export JAMSESSION_EVENTS_PATH="$EVENTS"
+      else
+        printf 'warning: cannot write events to %s; continuing without an event transcript\n' "$EVENTS" >&2
+      fi
     fi
     # Four arguments name a tier (groups.toml `tiers`) in place of provider, model and effort.
     if [ "${#failover_args[@]}" -gt 0 ] || [ $# -eq 4 ]; then

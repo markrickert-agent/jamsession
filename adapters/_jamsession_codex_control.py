@@ -380,8 +380,60 @@ def join_thread(client, session, subscribe=False, require_idle=False):
     return result["thread"]
 
 
+def codex_text(value):
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict):
+        return codex_text(value.get("text") or value.get("content") or value.get("summary"))
+    if isinstance(value, list):
+        return "\n".join(filter(None, map(codex_text, value)))
+    return ""
+
+
+def record_codex_tool(events, item, calls, completed):
+    kind = item.get("type")
+    call_id = item.get("id")
+    parent_id = item.get("parent_tool_use_id") or item.get("parentToolCallId")
+    if kind in ("tool_result", "toolResult", "command_output"):
+        result = item.get("output", item.get("text", ""))
+        return events.tool_result(item.get("tool_use_id") or item.get("toolUseId") or item.get("call_id") or call_id,
+                                  item.get("is_error", item.get("isError", item.get("status") == "failed")),
+                                  codex_text(result), parent_id)
+    if kind not in ("command_execution", "commandExecution", "mcp_tool_call", "mcpToolCall",
+                    "dynamicToolCall", "tool_call", "toolCall", "function_call", "file_change", "fileChange",
+                    "web_search", "webSearch", "collab_tool_call", "collabAgentToolCall"):
+        return False
+    if not call_id:
+        return False
+    if call_id not in calls:
+        tool_input = item.get("input", item.get("arguments"))
+        if tool_input is None:
+            supplied = {key: item[key] for key in ("command", "changes", "query", "prompt") if key in item}
+            tool_input = supplied or None
+        name = item.get("tool") or item.get("tool_name") or item.get("toolName") or item.get("name") or kind
+        events.tool_call(call_id, name, tool_input, parent_id)
+        calls.add(call_id)
+    if completed and kind not in ("tool_call", "toolCall", "function_call"):
+        result = item.get("aggregated_output", item.get("aggregatedOutput", item.get("result")))
+        exit_code = item.get("exit_code", item.get("exitCode"))
+        failed = item.get("status") in ("failed", "declined") or bool(exit_code) or bool(item.get("error"))
+        result = item.get("error") if result is None else result
+        text = codex_text(result) or (json.dumps(result) if result is not None else "")
+        events.tool_result(call_id, failed, text, parent_id)
+    return True
+
+
+def record_codex_usage(events, usage):
+    if isinstance(usage, dict) and usage:
+        events.usage(input_tokens=usage.get("input_tokens", usage.get("inputTokens")),
+                     output_tokens=usage.get("output_tokens", usage.get("outputTokens")),
+                     cache_read_tokens=usage.get("cached_input_tokens", usage.get("cachedInputTokens")),
+                     cost_usd=usage.get("cost_usd", usage.get("costUSD")))
+
+
 def resume_run(binary, session, prompt, model, effort, access):
     emitter = None
+    events = None
     adapter_dir = os.path.dirname(os.path.abspath(__file__))
     if os.environ.pop("JAMSESSION_STREAM", None) == "1" and os.path.isfile(
         os.path.join(adapter_dir, "_jamsession_stream.py")
@@ -389,9 +441,16 @@ def resume_run(binary, session, prompt, model, effort, access):
         sys.path.insert(0, adapter_dir)
         from _jamsession_stream import StreamEmitter
         emitter = StreamEmitter()
+    event_path = os.environ.pop("JAMSESSION_CONTROL_EVENTS", "")
+    if event_path and os.path.isfile(os.path.join(adapter_dir, "_jamsession_events.py")):
+        sys.path.insert(0, adapter_dir)
+        from _jamsession_events import AttemptEvents
+        events = AttemptEvents(event_path, session, model)
     client = connect_control(binary)
     try:
         thread = join_thread(client, session, subscribe=True, require_idle=True)
+        if events is not None:
+            events.session(session, model if model != "default" else thread.get("model"))
         if thread["status"]["type"] == "active":
             raise SessionBusy("session became busy; no prompt was sent")
         cwd = os.path.abspath(os.environ.get("JAMSESSION_CWD", os.getcwd()))
@@ -412,6 +471,7 @@ def resume_run(binary, session, prompt, model, effort, access):
         final_text = ""
         saw_delta = False
         delta_items = set()
+        calls = set()
 
         while True:
             client.deadline = time.monotonic() + 3600
@@ -424,29 +484,43 @@ def resume_run(binary, session, prompt, model, effort, access):
             if params.get("threadId") != session or params.get("turnId", params.get("turn", {}).get("id")) != turn["id"]:
                 continue
             method = event.get("method")
-            if emitter and method == "item/agentMessage/delta":
+            if method == "item/agentMessage/delta":
                 delta = params.get("delta")
-                if isinstance(delta, str) and delta and params.get("phase") != "commentary":
+                if emitter and isinstance(delta, str) and delta and params.get("phase") != "commentary":
                     emitter.emit(delta)
                     saw_delta = True
                     item_id = params.get("itemId") or params.get("item_id")
                     if item_id:
                         delta_items.add(item_id)
+            elif method == "item/started":
+                if events is not None:
+                    record_codex_tool(events, params.get("item", {}), calls, False)
             elif method == "item/completed":
                 item = params.get("item", {})
                 item_type = item.get("type")
-                if item_type == "agentMessage" and item.get("phase") != "commentary":
+                if item_type == "agentMessage":
                     text = item.get("text", "")
-                    final_text = text
-                    if emitter:
-                        item_id = item.get("id") or params.get("itemId")
-                        if not ((item_id and item_id in delta_items) or saw_delta) and text:
-                            emitter.emit(text)
+                    if item.get("phase") != "commentary":
+                        final_text = text
+                        if emitter:
+                            item_id = item.get("id") or params.get("itemId")
+                            if not ((item_id and item_id in delta_items) or saw_delta) and text:
+                                emitter.emit(text)
+                    if events is not None and text:
+                        events.message(text)
+                elif events is not None and item_type in ("reasoning", "thinking"):
+                    text = codex_text(item)
+                    if text:
+                        events.thinking(text)
+                elif events is not None and not record_codex_tool(events, item, calls, True):
+                    events.raw("stdout", json.dumps(event, separators=(",", ":")))
                 if emitter:
                     emitter.boundary()
                     saw_delta = False
             elif method == "turn/completed":
                 completed = params["turn"]
+                if events is not None:
+                    record_codex_usage(events, completed.get("usage"))
                 if emitter:
                     emitter.finish()
                 elif final_text:
@@ -454,6 +528,19 @@ def resume_run(binary, session, prompt, model, effort, access):
                 if completed["status"] != "completed":
                     raise ControlError("Codex turn " + completed["status"] + ": " + str(completed.get("error")))
                 return 0
+            elif events is not None:
+                if method == "thread/tokenUsage/updated":
+                    usage = params.get("tokenUsage", {})
+                    record_codex_usage(events, usage.get("last") if isinstance(usage, dict) else None)
+                elif method == "error":
+                    error = params.get("error")
+                    events.error(codex_text(error) or json.dumps(error))
+                elif isinstance(method, str) and method != "turn/started" and not method.endswith("/delta"):
+                    events.raw("stdout", json.dumps(event, separators=(",", ":")))
+    except (ControlError, OSError, ValueError, TypeError, KeyError) as error:
+        if events is not None:
+            events.error(str(error))
+        raise
     finally:
         client.close()
 

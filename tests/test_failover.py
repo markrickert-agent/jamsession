@@ -317,6 +317,12 @@ if gate and isinstance(reply, list):
 else:
     sys.stdout.write(reply if isinstance(reply, str) else "".join(reply))
     sys.stdout.flush()
+event_path = os.environ.get("JAMSESSION_EVENTS_PATH")
+if event_path:
+    text = reply if isinstance(reply, str) else "".join(reply)
+    with open(event_path, "a") as events:
+        events.write(json.dumps({"type": "raw", "ts": "fixture", "stream": "stdout",
+                                 "line": text.strip()}) + "\n")
 sys.exit(status)
 """
 
@@ -1050,6 +1056,54 @@ class FailoverRunTests(unittest.TestCase):
                 os.environ.pop("JAMSESSION_ACCOUNTS", None)
             else:
                 os.environ["JAMSESSION_ACCOUNTS"] = old_acc
+
+    def test_events_stay_in_one_file_across_a_refusal_and_the_next_attempt(self):
+        events = Path(self.temp.name) / "run.events.jsonl"
+        reply, calls = self.run_helper(
+            {"claude": [REFUSAL, "denied\n", "refusal: limit: quota\n"], "devin": [0, "answer\n"]},
+            "run", "--events", str(events), "claude", "new", "claude-opus-5-5", "medium", "edit", "do it",
+        )
+        self.assertEqual(reply.returncode, 0, reply.stderr)
+        self.assertEqual(reply.stdout, "answer\n")
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("--events", calls[0])
+        records = [json.loads(line) for line in events.read_text().splitlines()]
+        types = [record["type"] for record in records]
+        self.assertEqual(types, ["raw", "error", "status", "raw"])
+        self.assertIn("refused", records[1]["text"])
+        self.assertEqual([record["line"] for record in records if record["type"] == "raw"],
+                         ["denied", "answer"])
+
+    def test_events_env_path_is_used_and_the_flag_wins(self):
+        root = Path(self.temp.name)
+        env_events, flag_events = root / "env.events", root / "flag.events"
+        reply, _ = self.run_helper({"claude": [0, "ok\n"]}, "run", "--events", str(flag_events),
+                                   "claude", "new", "claude-opus-5-5", "medium", "edit", "do it",
+                                   extra_env={"JAMSESSION_EVENTS": str(env_events)})
+        self.assertEqual(reply.returncode, 0, reply.stderr)
+        self.assertTrue(flag_events.exists())
+        self.assertFalse(env_events.exists())
+
+    def test_unwritable_events_destination_warns_and_run_succeeds(self):
+        blocker = Path(self.temp.name) / "not-a-directory"
+        blocker.write_text("x")
+        reply, calls = self.run_helper(
+            {"claude": [0, "answer\n"]}, "run", "--events", str(blocker / "child" / "e.jsonl"),
+            "claude", "new", "claude-opus-5-5", "medium", "edit", "do it")
+        self.assertEqual(reply.returncode, 0, reply.stderr)
+        self.assertEqual(reply.stdout, "answer\n")
+        self.assertIn("warning: cannot write events", reply.stderr)
+        self.assertEqual(len(calls), 1)
+
+    def test_streaming_with_events_keeps_stdout_and_exit(self):
+        events = Path(self.temp.name) / "stream.events"
+        reply, calls = self.run_helper(
+            {"claude": [0, "streamed\n"]}, "run", "--stream", "--events", str(events),
+            "claude", "new", "claude-opus-5-5", "medium", "edit", "do it")
+        self.assertEqual(reply.returncode, 0, reply.stderr)
+        self.assertEqual(reply.stdout, "streamed\n")
+        self.assertEqual(calls[0][:3], ["run", "--stream", "claude"])
+        self.assertTrue(events.exists())
 
     def test_streaming_passes_flag_and_retries_refusal_before_stdout(self):
         reply, calls = self.run_helper(

@@ -26,6 +26,8 @@ if _ACCOUNTS_DIR not in sys.path:
     sys.path.insert(0, _ACCOUNTS_DIR)
 import jamsession_accounts as accounts  # noqa: E402
 
+_EVENTS_DIR = str(Path(__file__).resolve().parent.parent / "adapters")
+
 REFUSAL = 75
 EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 DEFAULT_MIN_USAGE = 25.0
@@ -1075,13 +1077,19 @@ LAST_SESSION: dict[str, str] = {}  # the `session:` line of the latest attempt
 
 
 def attempt(cli: str, worksheet: str, candidate: Candidate, session: str, access: str, prompt: bytes,
-            remember: bool = False, stream: bool = False) -> tuple[int, bytes]:
+            remember: bool = False, stream: bool = False, events: str = "") -> tuple[int, bytes]:
     command = ([cli, "run"] + (["--stream"] if stream else [])
                + (["--worksheet", worksheet] if worksheet else [])
                + [candidate.provider_arg(), session, candidate.model, candidate.effort, access, "-"])
     # The selector that chose the first account must not veto a later account.
     env = os.environ.copy()
     env.pop(accounts.env_var(candidate.provider), None)
+    if events:
+        # The child appends; this top-level helper already truncated once.
+        env["JAMSESSION_EVENTS_PATH"] = events
+    else:
+        env.pop("JAMSESSION_EVENTS_PATH", None)
+    env.pop("JAMSESSION_EVENTS", None)
     # This child is the ladder, not the caller's choice. A bare default pool
     # must not warn again or switch to a later account.
     env["JAMSESSION_FAILOVER_STEP"] = "1"
@@ -1119,6 +1127,8 @@ def attempt(cli: str, worksheet: str, candidate: Candidate, session: str, access
         reader.start()
         LAST_SESSION.clear()
         for line in process.stderr:
+            if events and line.startswith(b"refusal: "):
+                LAST_SESSION["refusal"] = line.decode(errors="replace").strip()
             if line.startswith(b"session: "):
                 LAST_SESSION["id"] = line[len(b"session: "):].decode(errors="replace").strip()
                 if remember and LAST_SESSION["id"]:  # now, so a run stopped midway can still be resumed
@@ -1144,6 +1154,8 @@ def attempt(cli: str, worksheet: str, candidate: Candidate, session: str, access
         writer.start()
         LAST_SESSION.clear()
         for line in process.stderr:
+            if events and line.startswith(b"refusal: "):
+                LAST_SESSION["refusal"] = line.decode(errors="replace").strip()
             if line.startswith(b"session: "):
                 LAST_SESSION["id"] = line[len(b"session: "):].decode(errors="replace").strip()
                 if remember and LAST_SESSION["id"]:  # now, so a run stopped midway can still be resumed
@@ -1227,7 +1239,23 @@ def skip_reason(candidate: Candidate, usage: Usage, min_usage: float) -> str:
 
 
 def run(candidates: list[Candidate], session: str, access: str, prompt: bytes, *, cli: str, worksheet: str,
-        min_usage: float, latest: "Latest | None" = None, remember: bool = False, stream: bool = False) -> int:
+        min_usage: float, latest: "Latest | None" = None, remember: bool = False, stream: bool = False,
+        events: str = "") -> int:
+    event_writer = None
+    if events:
+        try:
+            if _EVENTS_DIR not in sys.path:
+                sys.path.insert(0, _EVENTS_DIR)
+            from _jamsession_events import EventWriter
+        except ImportError:
+            print("failover: events helper is not installed; continuing without an event transcript", file=sys.stderr)
+            events = ""
+        else:
+            event_writer = EventWriter(events)
+            event_writer.open(truncate=os.environ.get("JAMSESSION_EVENTS_PATH") != events)
+            if event_writer.failed:
+                event_writer = None
+                events = ""
     if not candidates:
         print("failover: all routes refused or were skipped; there is no answer", file=sys.stderr)
         return REFUSAL
@@ -1258,13 +1286,19 @@ def run(candidates: list[Candidate], session: str, access: str, prompt: bytes, *
         this_session = session if index == 0 else "new"
         if tried > 0:
             print(f"failover: trying {candidate.label()}", file=sys.stderr)
+            if event_writer is not None:
+                event_writer.status(f"failover: trying {candidate.label()}")
         if index > 0 and session != "new" and not noted:
             noted = True
             print(f"failover: session {session} cannot move across providers; starting new with only this prompt",
                   file=sys.stderr)
         tried += 1
-        status, reply = attempt(cli, worksheet, candidate, this_session, access, prompt, remember, stream=stream)
+        status, reply = attempt(cli, worksheet, candidate, this_session, access, prompt, remember,
+                                stream=stream, events=events)
         if status == REFUSAL:
+            if event_writer is not None:
+                reason = LAST_SESSION.get("refusal", "provider refused the attempt")
+                event_writer.error(f"{candidate.label()} refused ({reason})")
             if stream and reply:
                 print(f"failover: {candidate.label()} refused after streaming output; not retrying", file=sys.stderr)
                 return status
@@ -1318,7 +1352,8 @@ def avoid(candidates: list[Candidate], names: set[str]) -> list[Candidate]:
 
 def parse_options(args: list[str]) -> tuple[dict, list[str]]:
     options = {"allow_lower": False, "lowest_tier": "", "min_usage": None, "worksheet": "", "route": "", "json": False,
-               "avoid": set(), "stream": os.environ.get("JAMSESSION_STREAM") == "1"}
+               "avoid": set(), "stream": os.environ.get("JAMSESSION_STREAM") == "1",
+               "events": os.environ.get("JAMSESSION_EVENTS_PATH") or os.environ.get("JAMSESSION_EVENTS", "")}
     rest: list[str] = []
     iterator = iter(args)
     for arg in iterator:
@@ -1331,6 +1366,16 @@ def parse_options(args: list[str]) -> tuple[dict, list[str]]:
             options["allow_lower"] = True
         elif arg == "--stream":
             options["stream"] = True
+        elif arg == "--events":
+            value = next(iterator, None)
+            if not value:
+                raise Failure("--events needs a path")
+            options["events"] = value
+        elif arg.startswith("--events="):
+            value = arg.partition("=")[2]
+            if not value:
+                raise Failure("--events needs a path")
+            options["events"] = value
         elif arg == "--json":
             options["json"] = True
         elif arg in ("--min-usage", "--worksheet", "--route", "--lowest-tier"):
@@ -1426,7 +1471,8 @@ def main(argv: list[str]) -> int:
         if access not in ("read", "edit"):
             raise Failure("access must be read or edit")
         return run(candidates, session, access, read_prompt(prompt), cli=cli, worksheet=options["worksheet"],
-                   min_usage=min_usage, remember=bool(options["route"]), stream=options["stream"])
+                   min_usage=min_usage, remember=bool(options["route"]), stream=options["stream"],
+                   events=options["events"])
     raise Failure(f"unknown command '{command}'")
 
 
