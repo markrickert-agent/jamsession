@@ -70,14 +70,44 @@ Installs to `~/.agents/jamsession/` and links `~/.local/bin/jamsession`. Never t
 ### Run an agent
 
 ```sh
-jamsession run <provider> <new|session> <model> <effort> <read|edit> <prompt>
+jamsession run [--events <path>] <provider> <new|session> <model> <effort> <read|edit> <prompt>
 
 jamsession run codex new sol@latest high read "Review the current diff."
-jamsession run claude new opus@latest high edit "Implement the requested change."
+jamsession run --events /tmp/run.events.jsonl claude new opus@latest high edit "Implement the requested change."
 jamsession run codex 019abc sol@latest high read "Check the revised diff."
 ```
 
 Every part is required. Pass a session ID instead of `new` to resume, and `-` as the prompt to read stdin. The reply goes to stdout; session IDs, the session's current token size, and diagnostics go to stderr. Past 250K tokens it suggests handing off to a fresh session.
+
+`--events <path>` writes a separate transcript for provider, tier, `--route`, and `--failover` runs. Combine it with `--stream` or `--worksheet` as needed. `JAMSESSION_EVENTS=<path>` supplies the default destination. The flag takes precedence. Stdout still carries the buffered final reply or the existing `--stream` output. Exit codes, stderr diagnostics, usage accounting, and failover rules stay the same.
+
+Create the destination's parent directory before starting the run. Jam Session creates or truncates the file once at startup and flushes each complete UTF-8 JSON line as events arrive. If the file cannot be written, Jam Session warns on stderr and continues the run. The transcript keeps every attempted session in order across failover, with an `error` ending each refused attempt and a `status` notice before the next attempt. Jam Session removes the event setting before launching provider children and when handling `message --resume-with`.
+
+Each record has `type` and an ISO-8601 UTC `ts`. The caller assigns sequence, run, and task identifiers.
+
+| Type | Fields |
+| --- | --- |
+| `session` | One record per attempt, with the `sessionId` and `model` available when the first event arrives. |
+| `message`, `thinking` | `text` for a completed assistant or reasoning block. |
+| `tool_call` | `callId`, `name`, and the provider's JSON `input`. |
+| `tool_result` | The matching `callId`, `isError`, and `text`. |
+| `usage` | `inputTokens`, `outputTokens`, `cacheReadTokens`, `cacheWriteTokens`, and `costUSD` when available. |
+| `status`, `error` | `text` describing a run notice, provider error, or refusal. |
+| `raw` | `stream` (`stdout` or `stderr`) and the unclassified `line`, including incomplete lines. |
+
+Delegated events carry `parentId` when the provider identifies the spawning call. For Claude Code, Jam Session reads `parent_tool_use_id`.
+
+| Adapter | Transcript coverage |
+| --- | --- |
+| Claude Code | Init session, completed messages and thinking blocks, tool calls and results, token usage, and USD cost. |
+| Codex CLI | Thread identity, completed messages and reasoning, tool calls and results, and turn token usage. |
+| Codex control resume | Session identity, completed messages and reasoning, tool calls and results, and token usage notifications. Unmapped notifications for the turn are recorded as JSON. |
+| Copilot | Session identity, messages and reasoning, tool execution, and usage records. Captures USD cost when explicitly reported as such. |
+| Antigravity | Conversation identity, completed response and thought steps, tool steps with identifiable calls, and available token breakdowns. Aggregate-only token totals appear in the existing `session-size:` diagnostic. |
+| Grok | Session identity, text grouped at tool boundaries, reasoning and tool events when exposed, and available usage. Tool notices without a call ID remain raw. |
+| Muse | Session identity, assistant messages, reasoning, tool events with call IDs, and terminal usage when exposed. |
+| Devin | Raw stdout plus one final message. The session ID is available at launch for resumes and ACP-created sessions. |
+| Cursor | Session identity and one decoded final message at the end of the turn. |
 
 Routed and tier runs require a nonblank stdout answer. An empty successful turn exits 1 without retrying because it may already have changed files. Direct provider runs may instead use a reply artifact that the caller validates.
 
