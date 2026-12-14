@@ -1745,6 +1745,7 @@ check "installer installs Muse's adapter" test -x "$INSTALL_HOME/.agents/jamsess
 check "installer installs Antigravity's adapter" test -x "$INSTALL_HOME/.agents/jamsession/adapters/jamsession_antigravity"
 check "installer includes Codex's native control helper" test -f "$INSTALL_HOME/.agents/jamsession/adapters/_jamsession_codex_control.py"
 check "installer includes the shared stream helper" cmp -s "$ROOT/adapters/_jamsession_stream.py" "$INSTALL_HOME/.agents/jamsession/adapters/_jamsession_stream.py"
+check "installer includes the Antigravity events helper" cmp -s "$ROOT/adapters/_jamsession_antigravity_events.py" "$INSTALL_HOME/.agents/jamsession/adapters/_jamsession_antigravity_events.py"
 check "installer links the command" test -L "$INSTALL_HOME/.local/bin/jamsession"
 check "installer installs the accounts helper" test -x "$INSTALL_HOME/.agents/jamsession/bin/jamsession_accounts.py"
 check "installer ships the accounts example" contains "$INSTALL_HOME/.agents/jamsession/accounts.toml.example" CLAUDE_CONFIG_DIR
