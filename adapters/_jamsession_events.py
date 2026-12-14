@@ -4,6 +4,7 @@ import fcntl
 import json
 import os
 import selectors
+import stat
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -13,18 +14,21 @@ class EventWriter:
     def __init__(self, path, stream=None, session_marker=None):
         self.path = path
         self.stream = stream or sys.stderr
-        self.handle = None
+        self.fd = None
         self.failed = not path
         self.session_marker = session_marker or os.environ.get("JAMSESSION_EVENT_SESSION_MARKER")
 
     def open(self, truncate=False):
-        if self.failed or self.handle is not None:
-            return self.handle is not None
+        if self.failed or self.fd is not None:
+            return self.fd is not None
         try:
+            self.fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NONBLOCK, 0o666)
+            if not stat.S_ISREG(os.fstat(self.fd).st_mode):
+                raise OSError("destination is not a regular file")
             if truncate:
-                with open(self.path, "wb"):
-                    pass
-            self.handle = open(self.path, "ab", buffering=0)
+                fcntl.flock(self.fd, fcntl.LOCK_EX)
+                os.ftruncate(self.fd, 0)
+                fcntl.flock(self.fd, fcntl.LOCK_UN)
             return True
         except (OSError, ValueError) as error:
             self._fail(error)
@@ -40,12 +44,12 @@ class EventWriter:
         self.close()
 
     def close(self):
-        if self.handle is not None:
+        if self.fd is not None:
             try:
-                self.handle.close()
+                os.close(self.fd)
             except OSError:
                 pass
-            self.handle = None
+            self.fd = None
 
     def emit(self, event_type, **fields):
         if not self.open():
@@ -55,8 +59,14 @@ class EventWriter:
             record = {"type": event_type, "ts": ts, **fields}
             line = json.dumps(record, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n"
             encoded = line.encode("utf-8", errors="backslashreplace")
-            if self.handle.write(encoded) != len(encoded):
-                raise OSError("incomplete write")
+            fcntl.flock(self.fd, fcntl.LOCK_EX)
+            try:
+                start = os.fstat(self.fd).st_size
+                if os.write(self.fd, encoded) != len(encoded):
+                    os.ftruncate(self.fd, start)
+                    raise OSError("incomplete write")
+            finally:
+                fcntl.flock(self.fd, fcntl.LOCK_UN)
             return True
         except (OSError, ValueError, TypeError, RecursionError) as error:
             self._fail(error)
@@ -201,6 +211,14 @@ def emit_reply(path):
     writer.message(sys.stdin.buffer.read().decode("utf-8", errors="replace"))
 
 
+def initialize(path):
+    writer = EventWriter(path)
+    ok = writer.open(truncate=True)
+    writer.close()
+    return 0 if ok else 1
+
+
 if __name__ == "__main__":
     action, *args = sys.argv[1:]
-    sys.exit({"emit": emit, "capture": capture, "reply": emit_reply}[action](*args))
+    sys.exit({"emit": emit, "capture": capture, "reply": emit_reply,
+              "initialize": initialize}[action](*args))

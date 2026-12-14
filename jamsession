@@ -1802,7 +1802,14 @@ case "$command_name" in
     fi
     if [ -n "$EVENTS" ]; then
       case "$EVENTS" in /*) ;; *) EVENTS="$PWD/$EVENTS" ;; esac
-      if [ "${JAMSESSION_FAILOVER_STEP:-0}" = 1 ] || { : >"$EVENTS"; } 2>/dev/null; then
+      if [ "${JAMSESSION_FAILOVER_STEP:-0}" = 1 ]; then
+        export JAMSESSION_EVENTS_PATH="$EVENTS"
+      elif [ -f "$JAMSESSION_ADAPTER_DIR/_jamsession_events.py" ] &&
+           command -v "${JAMSESSION_PYTHON_BIN:-python3}" >/dev/null 2>&1; then
+        if "${JAMSESSION_PYTHON_BIN:-python3}" "$JAMSESSION_ADAPTER_DIR/_jamsession_events.py" initialize "$EVENTS"; then
+          export JAMSESSION_EVENTS_PATH="$EVENTS"
+        fi
+      elif { [ ! -e "$EVENTS" ] || [ -f "$EVENTS" ]; } && { : >"$EVENTS"; } 2>/dev/null; then
         export JAMSESSION_EVENTS_PATH="$EVENTS"
       else
         printf 'warning: cannot write events to %s; continuing without an event transcript\n' "$EVENTS" >&2

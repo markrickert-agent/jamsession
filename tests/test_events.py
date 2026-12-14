@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -88,6 +89,43 @@ class EventWriterTests(unittest.TestCase):
         writer = EventWriter(blocker / "child" / "events.jsonl", stream=Sink())
         writer.open()
         writer.message("still runs")
+        self.assertTrue(writer.failed)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("warning: cannot write events", warnings[0])
+
+    def test_short_write_rolls_back_the_incomplete_record(self):
+        path = self.root / "short.jsonl"
+        writer = EventWriter(path)
+        self.assertTrue(writer.session("fixture"))
+        real_write = os.write
+
+        def short_write(fd, line):
+            return real_write(fd, line[:10])
+
+        with mock.patch.object(events_module.os, "write", side_effect=short_write):
+            self.assertFalse(writer.message("partial record"))
+        self.assertTrue(writer.failed)
+        followup = EventWriter(path)
+        self.assertTrue(followup.message("complete record"))
+        followup.close()
+        records = self.read(path)
+        self.assertEqual([record["type"] for record in records], ["session", "message"])
+        self.assertEqual(records[1]["text"], "complete record")
+
+    def test_fifo_destination_is_rejected_without_hanging(self):
+        warnings = []
+
+        class Sink:
+            def write(self, text):
+                warnings.append(text)
+
+            def flush(self):
+                pass
+
+        fifo = self.root / "events.fifo"
+        os.mkfifo(fifo)
+        writer = EventWriter(fifo, stream=Sink())
+        self.assertFalse(writer.open())
         self.assertTrue(writer.failed)
         self.assertEqual(len(warnings), 1)
         self.assertIn("warning: cannot write events", warnings[0])
@@ -227,7 +265,19 @@ printf '%s\\n' \\
         self.assertEqual(result.returncode, 0)
         self.assertEqual(result.stdout, "Done.\n")
         self.assertIn("warning: cannot write events", result.stderr)
+        self.assertEqual(result.stderr.count("warning: cannot write events"), 1)
         self.assertIn("session:", result.stderr)
+
+    def test_readerless_fifo_warns_and_run_succeeds(self):
+        fifo = self.root / "events.fifo"
+        os.mkfifo(fifo)
+        result = subprocess.run([str(ROOT / "jamsession"), "run", "--events", str(fifo),
+                                 "claude", "new", "default", "high", "read", "hi"],
+                                env=self.base, capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "Done.\n")
+        self.assertIn("warning: cannot write events", result.stderr)
+        self.assertTrue(stat.S_ISFIFO(os.stat(fifo).st_mode))
 
     def test_flag_wins_over_environment(self):
         env = dict(self.base, JAMSESSION_EVENTS=str(self.root / "env.jsonl"))

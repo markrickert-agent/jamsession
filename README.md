@@ -103,7 +103,7 @@ Delegated events carry `parentId` when the provider identifies the spawning call
 | Codex CLI | Thread identity, completed messages and reasoning, tool calls and results, and turn token usage. |
 | Codex control resume | Session identity, completed messages and reasoning, tool calls and results, and token usage notifications. Unmapped notifications for the turn are recorded as JSON. |
 | Copilot | Session identity, messages and reasoning, tool execution, and usage records. Captures USD cost when explicitly reported as such. |
-| Antigravity | Conversation identity, completed response and thought steps, tool steps with identifiable calls, and available token breakdowns. Aggregate-only token totals appear in the existing `session-size:` diagnostic. |
+| Antigravity | Conversation identity, completed response and thought steps, tool calls and results (tool output comes from the conversation's local `transcript_full.jsonl` when available, otherwise the stream summary), planner thinking text, and available token breakdowns. Aggregate-only token totals appear in the existing `session-size:` diagnostic. |
 | Grok | Session identity, text grouped at tool boundaries, reasoning and tool events when exposed, and available usage. Tool notices without a call ID remain raw. |
 | Muse | Session identity, assistant messages, reasoning, tool events with call IDs, and terminal usage when exposed. |
 | Devin | Raw stdout plus one final message. The session ID is available at launch for resumes and ACP-created sessions. |
