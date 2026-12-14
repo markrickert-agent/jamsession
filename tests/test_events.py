@@ -27,6 +27,39 @@ AGY_SPEC.loader.exec_module(agy_events_module)
 EventWriter = events_module.EventWriter
 
 
+class CountingOpen:
+    """Stands in for `open` in the antigravity module and counts bytes read."""
+
+    def __init__(self):
+        self.bytes = 0
+        self.opens = 0
+
+    def __call__(self, *args, **kwargs):
+        self.opens += 1
+        handle = open(*args, **kwargs)
+        counter = self
+
+        class Handle:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                handle.close()
+
+            def fileno(self):
+                return handle.fileno()
+
+            def seek(self, *seek_args):
+                return handle.seek(*seek_args)
+
+            def read(self, *read_args):
+                data = handle.read(*read_args)
+                counter.bytes += len(data)
+                return data
+
+        return Handle()
+
+
 class EventWriterTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="jamsession-events-test-")
@@ -1017,6 +1050,23 @@ class AntigravityTranscriptTests(unittest.TestCase):
         path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
         return path
 
+    def append(self, data):
+        path = (self.home / ".gemini" / "antigravity-cli" / "brain" / self.Conversation /
+                ".system_generated" / "logs" / "transcript_full.jsonl")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "ab") as handle:
+            handle.write(data)
+        return path
+
+    @staticmethod
+    def line(row):
+        return (json.dumps(row) + "\n").encode("utf-8")
+
+    @staticmethod
+    def generic(index, body, status="DONE"):
+        return {"step_index": index, "type": "GENERIC", "status": status,
+                "content": "Created At: A\nCompleted At: B\n" + body}
+
     def tool_update(self, state="DONE", index=2, output="fallback"):
         return {"conversation_id": self.Conversation, "step_index": index, "state": state,
                 "step_type": "tool", "tool_name": "read_file",
@@ -1239,6 +1289,187 @@ class AntigravityTranscriptTests(unittest.TestCase):
                 self.assertEqual(records[-1]["text"], "safe fallback")
                 self.assertIs(records[-1]["isError"], False)
                 self.assertNotIn("LEAKED", path.read_text(encoding="utf-8"))
+
+    def test_transcript_refresh_reads_only_appended_bytes(self):
+        transcript = agy_events_module.Transcript(self.Conversation)
+        first = self.line(self.generic(2, "first body"))
+        self.append(first)
+        counter = CountingOpen()
+        with mock.patch.object(agy_events_module, "open", counter, create=True):
+            self.assertTrue(transcript.refresh())
+            self.assertEqual(counter.bytes, len(first))
+            self.assertEqual(transcript._offset, len(first))
+            counter.bytes = 0
+            second = self.line(self.generic(3, "second body"))
+            self.append(second)
+            self.assertTrue(transcript.refresh())
+            self.assertEqual(counter.bytes,
+                             len(second) + min(len(first), agy_events_module.ANCHOR_BYTES))
+            self.assertEqual(transcript._offset, len(first) + len(second))
+            counter.bytes = 0
+            counter.opens = 0
+            self.assertTrue(transcript.refresh())
+            self.assertEqual(counter.opens, 0)
+            self.assertEqual(counter.bytes, 0)
+        self.assertEqual(transcript.tool_text(2, "DONE"), "first body")
+        self.assertEqual(transcript.tool_text(3, "DONE"), "second body")
+
+    def test_transcript_incomplete_line_is_parsed_once_completed(self):
+        transcript = agy_events_module.Transcript(self.Conversation)
+        line = (json.dumps(self.generic(2, "bödy"), ensure_ascii=False) + "\n").encode("utf-8")
+        cut = line.index("ö".encode("utf-8")) + 1
+        with mock.patch.object(transcript, "_store", wraps=transcript._store) as store:
+            self.append(line[:cut])
+            self.assertTrue(transcript.refresh())
+            self.assertIsNone(transcript.tool_text(2, "DONE"))
+            self.assertEqual(transcript._offset, 0)
+            self.append(line[cut:-1])
+            self.assertTrue(transcript.refresh())
+            self.assertIsNone(transcript.tool_text(2, "DONE"))
+            self.assertEqual(transcript._offset, 0)
+            self.append(b"\n")
+            self.assertTrue(transcript.refresh())
+            self.assertEqual(transcript.tool_text(2, "DONE"), "bödy")
+            self.assertEqual(transcript._offset, len(line))
+            self.append(self.line(self.generic(3, "next")))
+            self.assertTrue(transcript.refresh())
+        self.assertEqual([c.args[0] for c in store.call_args_list], [2, 3])
+
+    def test_transcript_resets_when_file_is_replaced_truncated_or_rewritten(self):
+        planner_1 = {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE",
+                     "tool_calls": [{"name": "read_file"}]}
+        with self.subTest(case="replaced"):
+            transcript = agy_events_module.Transcript(self.Conversation)
+            path = self.write([planner_1, self.generic(2, "old")])
+            self.assertTrue(transcript.refresh())
+            old_ino = path.stat().st_ino
+            old_size = path.stat().st_size
+            rows = [self.generic(2, "new" * 50), self.generic(3, "extra")]
+            tmp = path.with_name("replacement.jsonl")
+            tmp.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+            os.replace(tmp, path)
+            self.assertNotEqual(path.stat().st_ino, old_ino)
+            self.assertGreater(path.stat().st_size, old_size)
+            counter = CountingOpen()
+            with mock.patch.object(agy_events_module, "open", counter, create=True):
+                self.assertTrue(transcript.refresh())
+                self.assertEqual(counter.bytes, path.stat().st_size)
+            self.assertEqual(set(transcript._rows), {2, 3})
+            self.assertEqual(transcript.tool_text(2, "DONE"), "new" * 50)
+            self.assertEqual(transcript._planners, [])
+            self.assertIsNone(transcript.planner_for_tool(2, "read_file"))
+        with self.subTest(case="truncated"):
+            transcript = agy_events_module.Transcript(self.Conversation)
+            path = self.write([planner_1, self.generic(2, "old"), self.generic(3, "x")])
+            self.assertTrue(transcript.refresh())
+            self.write([self.generic(5, "short")])
+            self.assertTrue(transcript.refresh())
+            self.assertEqual(set(transcript._rows), {5})
+            self.assertEqual(transcript._planners, [])
+            self.assertEqual(transcript._offset, path.stat().st_size)
+        with self.subTest(case="rewritten_in_place_larger"):
+            transcript = agy_events_module.Transcript(self.Conversation)
+            path = self.write([planner_1, self.generic(2, "partial", "RUNNING")])
+            self.assertTrue(transcript.refresh())
+            inode = path.stat().st_ino
+            size = path.stat().st_size
+            self.write([planner_1, self.generic(2, "complete body")])
+            self.assertEqual(path.stat().st_ino, inode)
+            self.assertGreater(path.stat().st_size, size)
+            counter = CountingOpen()
+            with mock.patch.object(agy_events_module, "open", counter, create=True):
+                self.assertTrue(transcript.refresh())
+                # The mismatched anchor is read once, then the whole file again.
+                self.assertGreaterEqual(counter.bytes, path.stat().st_size)
+            self.assertEqual(transcript.tool_text(2, "DONE"), "complete body")
+            self.assertEqual(transcript.planner_for_tool(2, "read_file"), 1)
+
+    def test_transcript_same_size_rewrite_rereads(self):
+        transcript = agy_events_module.Transcript(self.Conversation)
+        # The trailing row keeps the change outside the anchor window.
+        tail = self.generic(3, "z" * 100)
+        self.assertGreater(len(self.line(tail)), agy_events_module.ANCHOR_BYTES)
+        self.write([self.generic(2, "aaaa"), tail])
+        self.assertTrue(transcript.refresh())
+        path = self.write([self.generic(2, "bbbb"), tail])
+        stat = path.stat()
+        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1000000))
+        self.assertTrue(transcript.refresh())
+        self.assertEqual(transcript.tool_text(2, "DONE"), "bbbb")
+
+    def test_transcript_rewrite_inside_anchor_window_rereads(self):
+        transcript = agy_events_module.Transcript(self.Conversation)
+        old = self.line(self.generic(2, "aaaa"))
+        self.append(old)
+        self.assertTrue(transcript.refresh())
+        new = self.line(self.generic(2, "bbbb"))
+        changed = len(old) - old.index(b"aaaa")
+        # The byte just before the old offset still matches; the change does not.
+        self.assertEqual(new[-1:], old[-1:])
+        self.assertTrue(2 <= changed <= agy_events_module.ANCHOR_BYTES - 1)
+        path = self.write([self.generic(2, "bbbb"), self.generic(3, "next")])
+        self.assertTrue(path.read_bytes().startswith(new))
+        self.assertTrue(transcript.refresh())
+        self.assertEqual(transcript.tool_text(2, "DONE"), "bbbb")
+        self.assertEqual(transcript.tool_text(3, "DONE"), "next")
+
+    def test_transcript_duplicate_index_updates_planner_lookup(self):
+        transcript = agy_events_module.Transcript(self.Conversation)
+        planner = {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE",
+                   "tool_calls": [{"name": "read_file"}, {"name": "read_file"}]}
+        self.append(self.line(planner) + self.line(self.generic(2, "x")))
+        self.assertTrue(transcript.refresh())
+        self.assertEqual(transcript.planner_for_tool(2, "read_file"), 1)
+        self.append(self.line({"step_index": 1, "type": "GENERIC", "status": "DONE",
+                               "content": "c"}))
+        self.assertTrue(transcript.refresh())
+        self.assertIsNone(transcript.planner_for_tool(2, "read_file"))
+        self.assertEqual(transcript._planners, [])
+        self.append(self.line(planner))
+        self.assertTrue(transcript.refresh())
+        self.assertEqual(transcript.planner_for_tool(2, "read_file"), 1)
+        self.assertEqual(transcript._planners, [1])
+
+    def test_transcript_incremental_skips_bad_lines_like_full_read(self):
+        transcript = agy_events_module.Transcript(self.Conversation)
+        self.append(b"\xff\xfe\n"
+                    + json.dumps(self.generic(2, "crlf")).encode("utf-8") + b"\r\n"
+                    + b"[1, 2]\n"
+                    + b"\n"
+                    + b"{not json\n"
+                    + self.line(self.generic(3, "good")))
+        self.assertTrue(transcript.refresh())
+        self.append(self.line(self.generic(4, "later")))
+        self.assertTrue(transcript.refresh())
+        self.assertEqual(set(transcript._rows), {2, 3, 4})
+        self.assertEqual(transcript.tool_text(2, "DONE"), "crlf")
+        fresh = agy_events_module.Transcript(self.Conversation)
+        self.assertTrue(fresh.refresh())
+        self.assertEqual(fresh._rows, transcript._rows)
+        self.assertEqual(fresh._planners, transcript._planners)
+
+    def test_transcript_refresh_cost_is_linear(self):
+        transcript = agy_events_module.Transcript(self.Conversation)
+        counter = CountingOpen()
+        total = 0
+        with mock.patch.object(agy_events_module, "open", counter, create=True):
+            for index in range(5000):
+                if index % 10 == 0:
+                    row = {"step_index": index, "type": "PLANNER_RESPONSE", "status": "DONE",
+                           "tool_calls": [{"name": "read_file"}]}
+                else:
+                    row = self.generic(index, "x" * 100)
+                data = self.line(row)
+                self.append(data)
+                total += len(data)
+                self.assertTrue(transcript.refresh())
+        self.assertEqual(len(transcript._rows), 5000)
+        self.assertEqual(transcript._offset, total)
+        self.assertEqual(len(transcript._planners), 500)
+        self.assertEqual(transcript.planner_for_tool(4991, "read_file"), 4990)
+        self.assertGreaterEqual(counter.bytes, total)
+        self.assertLessEqual(counter.bytes, 2 * total)
+
 
 if __name__ == "__main__":
     unittest.main()
