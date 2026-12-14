@@ -9,12 +9,19 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "adapters"))
 SPEC = importlib.util.spec_from_file_location("jamsession_events", ROOT / "adapters" / "_jamsession_events.py")
 events_module = importlib.util.module_from_spec(SPEC)
 sys.modules["jamsession_events"] = events_module
 SPEC.loader.exec_module(events_module)
+AGY_SPEC = importlib.util.spec_from_file_location(
+    "jamsession_antigravity_events", ROOT / "adapters" / "_jamsession_antigravity_events.py")
+agy_events_module = importlib.util.module_from_spec(AGY_SPEC)
+sys.modules["jamsession_antigravity_events"] = agy_events_module
+AGY_SPEC.loader.exec_module(agy_events_module)
 
 EventWriter = events_module.EventWriter
 
@@ -335,6 +342,8 @@ class AntigravityEventAdapterTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="jamsession-events-agy-")
         self.root = Path(self.temp.name)
+        self.home = self.root / "home"
+        self.home.mkdir()
         self.config = self.root / "jamsession.conf"
         self.config.write_text("", encoding="utf-8")
         self.log = self.root / "args"
@@ -345,6 +354,16 @@ if [ "${1:-}" = models ]; then
   exit 0
 fi
 printf '%s\\n' "$*" >"$FAKE_LOG"
+if [ -n "${FAKE_AGY_STREAM_FILE:-}" ]; then
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      "@sleep "*) sleep "${line#@sleep }" ;;
+      "@row "*) printf '%s\\n' "${line#@row }" >>"$FAKE_AGY_TRANSCRIPT" ;;
+      *) printf '%s\\n' "$line" ;;
+    esac
+  done <"$FAKE_AGY_STREAM_FILE"
+  exit "${FAKE_EXIT:-0}"
+fi
 if [ "${FAKE_AGY_MODE:-default}" = stream ]; then
   printf '%s\\n' \\
 '{"event":"init","conversation_id":"agy-stream-2","init":{}}' \\
@@ -396,7 +415,7 @@ exit "${FAKE_EXIT:-0}"
                     "JAMSESSION_EVENTS", "JAMSESSION_EVENTS_PATH", "JAMSESSION_PROVIDER_CHILD",
                     "JAMSESSION_ANTIGRAVITY_BIN", "JAMSESSION_STREAM", "JAMSESSION_STREAM_CLI"):
             self.base.pop(key, None)
-        self.base.update(JAMSESSION_CONFIG=str(self.config),
+        self.base.update(HOME=str(self.home), JAMSESSION_CONFIG=str(self.config),
                          JAMSESSION_ANTIGRAVITY_BIN=str(self.bin), FAKE_LOG=str(self.log),
                          JAMSESSION_USAGE_REFRESH="0", JAMSESSION_USAGE_LINE="0",
                          JAMSESSION_ACCOUNTS=str(self.root / "no-accounts.toml"))
@@ -404,9 +423,11 @@ exit "${FAKE_EXIT:-0}"
     def tearDown(self):
         self.temp.cleanup()
 
-    def run_cli(self, *args):
-        return subprocess.run([str(ROOT / "jamsession"), *args], env=self.base,
-                              capture_output=True, text=True, timeout=60)
+    def run_cli(self, *args, env=None):
+        result = subprocess.run([str(ROOT / "jamsession"), *args], env=env or self.base,
+                                capture_output=True, text=True, timeout=60)
+        self.assertNotIn("Traceback", result.stderr)
+        return result
 
     def records(self):
         return [json.loads(line) for line in self.events.read_text(encoding="utf-8").splitlines()]
@@ -558,6 +579,616 @@ exit "${FAKE_EXIT:-0}"
         self.assertTrue(any(r["type"] == "tool_result" and r["callId"] == "agy-events-1:55"
                             for r in self.records()))
 
+    # --- transcript enrichment fixtures -------------------------------------
+
+    def write_transcript(self, rows, home=None, conversation="agy-events-1"):
+        path = (Path(home or self.home) / ".gemini" / "antigravity-cli" / "brain" / conversation /
+                ".system_generated" / "logs" / "transcript_full.jsonl")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        return path
+
+    @staticmethod
+    def transcript_rows():
+        return [
+            {"step_index": 0, "source": "USER", "type": "USER_INPUT", "status": "DONE",
+             "content": "Read the note."},
+            {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "thinking": "Check both files.",
+             "tool_calls": [{"name": "read_file", "args": {"Path": "/tmp/note.txt"}},
+                            {"name": "read_file", "args": {"Path": "/tmp/missing.txt"}}]},
+            {"step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+             "content": "Created At: A\nCompleted At: B\nShowing lines 1-2 of 2\n1: line one\n2: line two"},
+            {"step_index": 3, "source": "MODEL", "type": "GENERIC", "status": "ERROR",
+             "error": "file does not exist",
+             "content": "Created At: A\nCompleted At: B\nEncountered error in step execution: file does not exist"},
+            {"step_index": 4, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "content": "Done."},
+        ]
+
+    @staticmethod
+    def shared_stream(state="DONE"):
+        updates = [
+            {"event": "init", "conversation_id": "agy-events-1", "init": {}},
+            {"event": "step_update", "step_update": {
+                "conversation_id": "agy-events-1", "step_index": 2, "state": "ACTIVE",
+                "step_type": "tool", "tool_name": "read_file",
+                "tool_info": {"name": "read_file", "parameters": {"Path": "/tmp/note.txt"}}}},
+            {"event": "step_update", "step_update": {
+                "conversation_id": "agy-events-1", "step_index": 2, "state": "DONE",
+                "step_type": "tool", "tool_name": "read_file", "duration_seconds": 0.5,
+                "tool_info": {"name": "read_file", "parameters": {"Path": "/tmp/note.txt"},
+                              "output": "2 lines, 28 bytes"}}},
+            {"event": "step_update", "step_update": {
+                "conversation_id": "agy-events-1", "step_index": 3, "state": "ERROR",
+                "step_type": "tool", "tool_name": "read_file", "duration_seconds": 0.1,
+                "tool_info": {"name": "read_file", "parameters": {"Path": "/tmp/missing.txt"},
+                              "error": {"type": "TOOL_ERROR", "message": "file does not exist"}}}},
+            {"event": "step_update", "step_update": {
+                "conversation_id": "agy-events-1", "step_index": 4, "state": "DONE",
+                "step_type": "agent_response", "text_delta": "Done."}},
+            {"event": "result", "result": {
+                "conversation_id": "agy-events-1", "status": "SUCCESS", "response": "Done.",
+                "usage": {"input_tokens": 11, "output_tokens": 5, "total_tokens": 4321}}},
+        ]
+        if state == "FAILED":
+            updates[-1] = {"event": "result", "result": {
+                "conversation_id": "agy-events-1", "status": "FAILED", "response": "Done.",
+                "error": "provider failed", "usage": {"total_tokens": 4321}}}
+        return "".join(json.dumps(update) + "\n" for update in updates)
+
+    def use_stream(self, text):
+        self.stream_file = self.root / "stream.jsonl"
+        self.stream_file.write_text(text, encoding="utf-8")
+        self.base["FAKE_AGY_STREAM_FILE"] = str(self.stream_file)
+
+    def write_fixture(self):
+        self.write_transcript(self.transcript_rows())
+        self.use_stream(self.shared_stream())
+
+    def semantic(self):
+        return [(r["type"], r.get("callId") or r.get("text")) for r in self.records()
+                if r["type"] != "raw"]
+
+    def run_events(self, *extra, env=None):
+        return self.run_cli("run", "--events", str(self.events), *extra,
+                            "antigravity", "new", "default", "default", "read", "hi", env=env)
+
+    def test_transcript_enriches_read_and_orders_planner_thinking(self):
+        self.write_fixture()
+        result = self.run_events()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "Done.")
+        records = self.records()
+        self.assertEqual(self.semantic(), [
+            ("session", None), ("thinking", "Check both files."),
+            ("tool_call", "agy-events-1:2"), ("tool_result", "agy-events-1:2"),
+            ("tool_call", "agy-events-1:3"), ("tool_result", "agy-events-1:3"),
+            ("message", "Done."), ("usage", None)])
+        thinking = [r for r in records if r["type"] == "thinking"]
+        self.assertEqual([r["text"] for r in thinking], ["Check both files."])
+        read = self.events_for("agy-events-1:2")
+        self.assertEqual(read[-1]["text"], "Showing lines 1-2 of 2\n1: line one\n2: line two")
+        self.assertFalse(read[-1]["isError"])
+        failed = self.events_for("agy-events-1:3")
+        self.assertEqual(failed[-1]["text"], "file does not exist")
+        self.assertTrue(failed[-1]["isError"])
+
+    def test_transcript_thinking_without_tools_precedes_message(self):
+        rows = self.transcript_rows()
+        rows[4] = {"step_index": 4, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                   "status": "DONE", "thinking": "Prepare answer.", "content": "Done."}
+        self.write_transcript(rows)
+        updates = [
+            {"event": "init", "conversation_id": "agy-events-1", "init": {}},
+            {"event": "step_update", "step_update": {
+                "conversation_id": "agy-events-1", "step_index": 4, "state": "DONE",
+                "step_type": "agent_response", "text_delta": "Done."}},
+            {"event": "result", "result": {"conversation_id": "agy-events-1", "status": "SUCCESS",
+                                           "response": "Done.", "usage": {"total_tokens": 4321}}},
+        ]
+        self.use_stream("".join(json.dumps(u) + "\n" for u in updates))
+        result = self.run_events()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        types = [r["type"] for r in self.records()]
+        self.assertNotIn("tool_call", types)
+        self.assertNotIn("tool_result", types)
+        thinking = [i for i, r in enumerate(self.records()) if r["type"] == "thinking"]
+        self.assertEqual(len(thinking), 1)
+        self.assertEqual(self.records()[thinking[0]]["text"], "Prepare answer.")
+        self.assertLess(thinking[0], next(i for i, r in enumerate(self.records()) if r["type"] == "message"))
+
+    def test_transcript_thinking_is_not_replayed_for_resume(self):
+        rows = [
+            {"step_index": 0, "source": "USER", "type": "USER_INPUT", "status": "DONE",
+             "content": "Earlier request."},
+            {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "thinking": "Old reasoning.",
+             "tool_calls": [{"name": "read_file", "args": {"Path": "/tmp/old.txt"}}]},
+            {"step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+             "content": "Created At: A\nCompleted At: B\nold file contents"},
+            {"step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "thinking": "New reasoning."},
+        ]
+        self.write_transcript(rows)
+        updates = [
+            {"event": "init", "conversation_id": "agy-events-1", "init": {}},
+            {"event": "step_update", "step_update": {
+                "conversation_id": "agy-events-1", "step_index": 3, "state": "DONE",
+                "step_type": "agent_response", "text_delta": "Done."}},
+            {"event": "result", "result": {"conversation_id": "agy-events-1", "status": "SUCCESS",
+                                           "response": "Done.", "usage": {"total_tokens": 4321}}},
+        ]
+        self.use_stream("".join(json.dumps(u) + "\n" for u in updates))
+        result = self.run_events()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        records = self.records()
+        self.assertEqual([r["text"] for r in records if r["type"] == "thinking"], ["New reasoning."])
+        self.assertNotIn("Old reasoning.", self.events.read_text(encoding="utf-8"))
+        self.assertNotIn("old file contents", self.events.read_text(encoding="utf-8"))
+        self.assertFalse(any(r["type"] in ("tool_call", "tool_result") for r in records))
+
+    def test_native_and_transcript_thinking_are_deduplicated(self):
+        self.write_transcript(self.transcript_rows())
+        updates = [
+            {"event": "init", "conversation_id": "agy-events-1", "init": {}},
+            {"event": "step_update", "step_update": {
+                "conversation_id": "agy-events-1", "step_index": 1, "state": "ACTIVE",
+                "step_type": "thought", "thinking_delta": "Check "}},
+            {"event": "step_update", "step_update": {
+                "conversation_id": "agy-events-1", "step_index": 1, "state": "ACTIVE",
+                "step_type": "thought", "thinking_delta": "both files."}},
+            {"event": "step_update", "step_update": {
+                "conversation_id": "agy-events-1", "step_index": 1, "state": "DONE",
+                "step_type": "thought"}},
+            {"event": "step_update", "step_update": {
+                "conversation_id": "agy-events-1", "step_index": 2, "state": "ACTIVE",
+                "step_type": "tool", "tool_name": "read_file",
+                "tool_info": {"name": "read_file", "parameters": {"Path": "/tmp/note.txt"}}}},
+            {"event": "step_update", "step_update": {
+                "conversation_id": "agy-events-1", "step_index": 2, "state": "DONE",
+                "step_type": "tool", "tool_name": "read_file",
+                "tool_info": {"name": "read_file", "parameters": {"Path": "/tmp/note.txt"},
+                              "output": "2 lines, 28 bytes"}}},
+            {"event": "result", "result": {"conversation_id": "agy-events-1", "status": "SUCCESS",
+                                           "response": "Done.", "usage": {"total_tokens": 4321}}},
+        ]
+        self.use_stream("".join(json.dumps(u) + "\n" for u in updates))
+        result = self.run_events()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        thinking = [r for r in self.records() if r["type"] == "thinking"]
+        self.assertEqual(len(thinking), 1, thinking)
+        self.assertEqual(thinking[0]["text"], "Check both files.")
+
+    def test_terminal_only_tool_and_duplicate_done_keep_one_pair(self):
+        self.write_transcript(self.transcript_rows())
+        updates = [
+            {"event": "init", "conversation_id": "agy-events-1", "init": {}},
+            {"event": "step_update", "step_update": {
+                "conversation_id": "agy-events-1", "step_index": 2, "state": "DONE",
+                "step_type": "tool", "tool_name": "read_file",
+                "tool_info": {"name": "read_file", "parameters": {"Path": "/tmp/note.txt"},
+                              "output": "2 lines, 28 bytes"}}},
+            {"event": "step_update", "step_update": {
+                "conversation_id": "agy-events-1", "step_index": 2, "state": "DONE",
+                "step_type": "tool", "tool_name": "read_file",
+                "tool_info": {"name": "read_file", "parameters": {"Path": "/tmp/note.txt"},
+                              "output": "2 lines, 28 bytes"}}},
+            {"event": "result", "result": {"conversation_id": "agy-events-1", "status": "SUCCESS",
+                                           "response": "Done.", "usage": {"total_tokens": 4321}}},
+        ]
+        self.use_stream("".join(json.dumps(u) + "\n" for u in updates))
+        result = self.run_events()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        records = self.records()
+        self.assertEqual([r["text"] for r in records if r["type"] == "thinking"],
+                         ["Check both files."])
+        pair = self.events_for("agy-events-1:2")
+        self.assertEqual([r["type"] for r in pair], ["tool_call", "tool_result"])
+        self.assertEqual(pair[1]["text"], "Showing lines 1-2 of 2\n1: line one\n2: line two")
+
+    def test_transcript_misses_preserve_stream_fallbacks(self):
+        base_rows = self.transcript_rows()
+        cases = {
+            "absent": None,
+            "missing index": [row for row in base_rows if row["step_index"] != 2],
+            "malformed json": "not json\n{\"broken\":\n",
+            "incomplete final line": "".join(json.dumps(row) + "\n" for row in base_rows if row["step_index"] != 2)
+                                     + json.dumps(base_rows[2])[:20],
+            "running row": [dict(base_rows[2], status="RUNNING")],
+            "wrong step type": [dict(base_rows[2], type="PLANNER_RESPONSE")],
+            "mismatched status": [dict(base_rows[2], status="ERROR")],
+        }
+        # These cases keep the planner row, so only its thinking is added.
+        with_planner = {"missing index", "incomplete final line"}
+        for name, rows in cases.items():
+            with self.subTest(name=name):
+                self.events.unlink(missing_ok=True)
+                if rows is None:
+                    transcript = self.home / ".gemini" / "antigravity-cli" / "brain" / "agy-events-1" / \
+                        ".system_generated" / "logs" / "transcript_full.jsonl"
+                    transcript.unlink(missing_ok=True)
+                elif isinstance(rows, str):
+                    path = self.write_transcript([])
+                    path.write_text(rows, encoding="utf-8")
+                else:
+                    self.write_transcript(rows)
+                self.use_stream(self.shared_stream())
+                result = self.run_events()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "Done.")
+                expected = [("session", None, None)]
+                if name in with_planner:
+                    expected.append(("thinking", "Check both files.", None))
+                expected += [
+                    ("tool_call", "agy-events-1:2", None),
+                    ("tool_result", "agy-events-1:2", "2 lines, 28 bytes", False),
+                    ("tool_call", "agy-events-1:3", None),
+                    ("tool_result", "agy-events-1:3", "file does not exist", True),
+                    ("message", "Done.", None),
+                    ("usage", None, None),
+                ]
+                actual = []
+                for r in self.records():
+                    if r["type"] == "tool_result":
+                        actual.append((r["type"], r["callId"], r["text"], r["isError"]))
+                    else:
+                        actual.append((r["type"], r.get("callId") or r.get("text"), None))
+                self.assertEqual(actual, expected)
+
+    def test_streamed_response_thinking_survives_late_planner_row(self):
+        path = self.write_transcript([
+            {"step_index": 0, "source": "USER", "type": "USER_INPUT", "status": "DONE",
+             "content": "Say hello."}])
+        self.base["FAKE_AGY_TRANSCRIPT"] = str(path)
+        planner = {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                   "thinking": "Greet briefly.", "content": "Hello"}
+
+        def delta(state, text):
+            return json.dumps({"event": "step_update", "step_update": {
+                "conversation_id": "agy-events-1", "step_index": 1, "state": state,
+                "step_type": "agent_response", "text_delta": text}})
+
+        # The row lands well after the first delta's lookup window would close.
+        lines = [
+            json.dumps({"event": "init", "conversation_id": "agy-events-1", "init": {}}),
+            delta("ACTIVE", "Hel"),
+            "@sleep 0.4",
+            "@row " + json.dumps(planner),
+            delta("ACTIVE", "l"),
+            delta("DONE", "o"),
+            json.dumps({"event": "result", "result": {
+                "conversation_id": "agy-events-1", "status": "SUCCESS", "response": "Hello",
+                "usage": {"total_tokens": 4321}}}),
+        ]
+        self.use_stream("".join(line + "\n" for line in lines))
+        result = self.run_cli("run", "--stream", "--events", str(self.events),
+                              "antigravity", "new", "default", "default", "read", "hi")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "Hello\n")
+        self.assertEqual(self.semantic(), [
+            ("session", None), ("thinking", "Greet briefly."), ("message", "Hello"), ("usage", None)])
+
+    def test_transcript_enrichment_preserves_streamed_stdout(self):
+        self.write_fixture()
+        with_events = self.run_cli("run", "--stream", "--events", str(self.events),
+                                   "antigravity", "new", "default", "default", "read", "hi")
+        without = self.run_cli("run", "--stream", "antigravity", "new", "default", "default",
+                               "read", "hi")
+        self.assertEqual(with_events.returncode, 0, with_events.stderr)
+        self.assertEqual(without.returncode, 0, without.stderr)
+        self.assertEqual(with_events.stdout, "Done.\n")
+        self.assertEqual(without.stdout, "Done.\n")
+        self.assertIn("thinking", [r["type"] for r in self.records()])
+
+    def test_transcript_lookup_uses_effective_home(self):
+        alt_home = self.root / "alt-home"
+        alt_home.mkdir()
+        self.write_transcript(self.transcript_rows(), home=alt_home)
+        self.use_stream(self.shared_stream())
+        result = self.run_events(env=dict(self.base, HOME=str(alt_home)))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        read = self.events_for("agy-events-1:2")
+        self.assertEqual(read[-1]["text"], "Showing lines 1-2 of 2\n1: line one\n2: line two")
+
+    def test_transcript_large_command_output_is_preserved(self):
+        body = "x" * 70000 + "\nEND\n"
+        rows = [
+            {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+             "thinking": "Run it.",
+             "tool_calls": [{"name": "run_command", "args": {"CommandLine": "big"}}]},
+            {"step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+             "content": "Created At: A\nCompleted At: B\n" + body},
+        ]
+        self.write_transcript(rows)
+        updates = [
+            {"event": "init", "conversation_id": "agy-events-1", "init": {}},
+            {"event": "step_update", "step_update": {
+                "conversation_id": "agy-events-1", "step_index": 2, "state": "ACTIVE",
+                "step_type": "tool", "tool_name": "run_command",
+                "tool_info": {"name": "run_command", "parameters": {"CommandLine": "big"}}}},
+            {"event": "step_update", "step_update": {
+                "conversation_id": "agy-events-1", "step_index": 2, "state": "DONE",
+                "step_type": "tool", "tool_name": "run_command",
+                "tool_info": {"name": "run_command", "parameters": {"CommandLine": "big"},
+                              "output": "summary"}}},
+            {"event": "result", "result": {"conversation_id": "agy-events-1", "status": "SUCCESS",
+                                           "response": "Done.", "usage": {"total_tokens": 4321}}},
+        ]
+        self.use_stream("".join(json.dumps(u) + "\n" for u in updates))
+        result = self.run_events()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        answers = [r for r in self.records() if r["type"] == "tool_result"]
+        self.assertEqual(len(answers), 1)
+        self.assertEqual(answers[0]["text"], body)
+        self.assertIn("END\n", answers[0]["text"])
+
+    def test_transcript_unrelated_fields_are_not_exported(self):
+        rows = self.transcript_rows()
+        rows[0]["content"] = "SENTINEL-USER-INPUT"
+        rows[1]["content"] = "SENTINEL-UNRELATED-PLANNER"
+        rows[1]["extra"] = "SENTINEL-UNUSED-FIELD"
+        self.write_transcript(rows)
+        self.use_stream(self.shared_stream())
+        result = self.run_events()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        output = self.events.read_text(encoding="utf-8")
+        for sentinel in ("SENTINEL-USER-INPUT", "SENTINEL-UNRELATED-PLANNER", "SENTINEL-UNUSED-FIELD"):
+            with self.subTest(sentinel=sentinel):
+                self.assertNotIn(sentinel, output)
+                self.assertNotIn(sentinel, result.stdout)
+                self.assertNotIn(sentinel, result.stderr)
+
+
+class AntigravityTranscriptTests(unittest.TestCase):
+    """Bounded retry and transcript parsing without launching a provider."""
+
+    Conversation = "agy-events-1"
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="jamsession-transcript-")
+        self.root = Path(self.temp.name)
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.original_home = os.environ.get("HOME")
+        os.environ["HOME"] = str(self.home)
+
+    def tearDown(self):
+        if self.original_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = self.original_home
+        self.temp.cleanup()
+
+    def write(self, rows):
+        path = (self.home / ".gemini" / "antigravity-cli" / "brain" / self.Conversation /
+                ".system_generated" / "logs" / "transcript_full.jsonl")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        return path
+
+    def tool_update(self, state="DONE", index=2, output="fallback"):
+        return {"conversation_id": self.Conversation, "step_index": index, "state": state,
+                "step_type": "tool", "tool_name": "read_file",
+                "tool_info": {"name": "read_file", "parameters": {"Path": "/tmp/note.txt"},
+                              "output": output}}
+
+    def messages(self, path):
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
+
+    def test_strip_tool_headers_removes_repeated_pairs_only(self):
+        content = "Created At: A\nCompleted At: B\nCreated At: A\nCompleted At: B\n  first\nCreated At: inside\n\n"
+        self.assertEqual(agy_events_module.strip_tool_headers(content),
+                         "  first\nCreated At: inside\n\n")
+        self.assertEqual(agy_events_module.strip_tool_headers("Created At: A\nbody"), "Created At: A\nbody")
+        self.assertEqual(agy_events_module.strip_tool_headers("plain"), "plain")
+
+    def test_transcript_retry_reads_late_row(self):
+        path = self.root / "events.jsonl"
+        planner = {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE",
+                   "tool_calls": [{"name": "read_file", "args": {"Path": "/tmp/note.txt"}}]}
+        self.write([planner])
+        clock = [0.0]
+        sleep_calls = []
+
+        def advance(seconds):
+            sleep_calls.append(seconds)
+            clock[0] += seconds
+            if len(sleep_calls) == 1:
+                self.write([planner, {"step_index": 2, "type": "GENERIC", "status": "RUNNING",
+                                      "content": "Created At: A\nCompleted At: B\npartial"}])
+            elif len(sleep_calls) == 2:
+                self.write([planner, {"step_index": 2, "type": "GENERIC", "status": "DONE",
+                                      "content": "Created At: A\nCompleted At: B\nlate body"}])
+
+        with mock.patch.object(agy_events_module, "monotonic", lambda: clock[0]), \
+                mock.patch.object(agy_events_module, "sleep", advance):
+            events = agy_events_module.AntigravityEvents(path, self.Conversation, "model")
+            events.handle(self.tool_update("ACTIVE"), "line", self.Conversation)
+            events.handle(self.tool_update("DONE"), "line", self.Conversation)
+            events.finish()
+        events._writer.close()
+        self.assertEqual(len(sleep_calls), 2)
+        for actual, expected in zip(sleep_calls, [0.025, 0.05]):
+            self.assertAlmostEqual(actual, expected)
+        records = self.messages(path)
+        self.assertEqual([r["type"] for r in records], ["session", "tool_call", "tool_result"])
+        self.assertEqual(records[-1]["text"], "late body")
+        self.assertFalse(records[-1]["isError"])
+
+    def test_planner_without_thinking_does_not_wait(self):
+        path = self.root / "events.jsonl"
+        self.write([
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE",
+             "tool_calls": [{"name": "read_file", "args": {"Path": "/tmp/note.txt"}}]},
+            {"step_index": 2, "type": "GENERIC", "status": "DONE",
+             "content": "Created At: A\nCompleted At: B\nbody"},
+            {"step_index": 3, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Done."},
+        ])
+        sleeps = []
+        with mock.patch.object(agy_events_module, "monotonic", lambda: 0.0), \
+                mock.patch.object(agy_events_module, "sleep", sleeps.append):
+            events = agy_events_module.AntigravityEvents(path, self.Conversation, "model")
+            events.handle(self.tool_update("ACTIVE"), "line", self.Conversation)
+            events.handle(self.tool_update("DONE"), "line", self.Conversation)
+            events.handle({"conversation_id": self.Conversation, "step_index": 3, "state": "DONE",
+                           "step_type": "agent_response", "text_delta": "Done."},
+                          "line", self.Conversation, message_text="Done.")
+            events.finish()
+        events._writer.close()
+        self.assertEqual(sleeps, [])
+        records = self.messages(path)
+        self.assertEqual([r["type"] for r in records],
+                         ["session", "tool_call", "tool_result", "message"])
+        self.assertEqual(records[2]["text"], "body")
+
+    def test_lookup_exception_falls_back_to_stream(self):
+        path = self.root / "events.jsonl"
+        self.write([
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "thinking": "Think.",
+             "tool_calls": [{"name": "read_file", "args": {}}, {"name": "read_file", "args": {}}]},
+            {"step_index": 2, "type": "GENERIC", "status": "DONE",
+             "content": "Created At: A\nCompleted At: B\nbody"},
+            {"step_index": 3, "type": "GENERIC", "status": "ERROR", "error": "transcript error"},
+        ])
+        failed = self.tool_update("ERROR", index=3, output=None)
+        failed["tool_info"]["error"] = {"type": "TOOL_ERROR", "message": "stream error"}
+        boom = mock.Mock(side_effect=RuntimeError("lookup failed"))
+        with mock.patch.object(agy_events_module.Transcript, "refresh", boom):
+            events = agy_events_module.AntigravityEvents(path, self.Conversation, "model")
+            events.handle(self.tool_update("ACTIVE", output=None), "line", self.Conversation)
+            events.handle(self.tool_update("DONE"), "line", self.Conversation)
+            events.handle(failed, "line", self.Conversation)
+            events.finish()
+        events._writer.close()
+        self.assertTrue(boom.called)
+        records = self.messages(path)
+        self.assertEqual([(r["type"], r.get("callId")) for r in records], [
+            ("session", None),
+            ("tool_call", "agy-events-1:2"), ("tool_result", "agy-events-1:2"),
+            ("tool_call", "agy-events-1:3"), ("tool_result", "agy-events-1:3")])
+        self.assertEqual((records[2]["text"], records[2]["isError"]), ("fallback", False))
+        self.assertEqual((records[4]["text"], records[4]["isError"]), ("stream error", True))
+
+    def test_deeply_nested_transcript_row_is_skipped(self):
+        path = self.write([])
+        nested = '{"step_index":9,"x":' + "[" * 200000 + "]" * 200000 + "}\n"
+        good = json.dumps({"step_index": 2, "type": "GENERIC", "status": "DONE",
+                           "content": "Created At: A\nCompleted At: B\nbody"}) + "\n"
+        path.write_text(nested + good, encoding="utf-8")
+        transcript = agy_events_module.Transcript(self.Conversation)
+        self.assertTrue(transcript.refresh())
+        self.assertEqual(transcript.tool_text(2, "DONE"), "body")
+
+    def test_planner_for_tool_stops_at_nearest_planner(self):
+        self.write([
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "thinking": "Old.",
+             "tool_calls": [{"name": "read_file"}] * 5},
+            {"step_index": 4, "type": "PLANNER_RESPONSE", "status": "DONE", "thinking": "New.",
+             "tool_calls": [{"name": "run_command"}]},
+        ])
+        transcript = agy_events_module.Transcript(self.Conversation)
+        self.assertTrue(transcript.refresh())
+        self.assertEqual(transcript.planner_for_tool(5, "run_command"), 4)
+        self.assertIsNone(transcript.planner_for_tool(6, "read_file"))
+        self.assertEqual(transcript.planner_for_tool(3, "read_file"), 1)
+
+    def test_transcript_retry_expires_at_original_deadline(self):
+        path = self.root / "events.jsonl"
+        clock = [0.0]
+        sleeps = []
+
+        def advance(seconds):
+            sleeps.append(seconds)
+            clock[0] += seconds
+
+        agy_events_module.monotonic = lambda: clock[0]
+        agy_events_module.sleep = advance
+        events = agy_events_module.AntigravityEvents(path, self.Conversation, "model")
+        try:
+            events.handle(self.tool_update(), "line", self.Conversation)
+            events.finish()
+        finally:
+            agy_events_module.monotonic = time.monotonic
+            agy_events_module.sleep = time.sleep
+        self.assertEqual(len(sleeps), 3)
+        for actual, expected in zip(sleeps, [0.025, 0.05, 0.075]):
+            self.assertAlmostEqual(actual, expected)
+        events._writer.close()
+        records = self.messages(path)
+        self.assertEqual([r["type"] for r in records],
+                         ["session", "tool_call", "tool_result"])
+        self.assertEqual(records[-1]["text"], "fallback")
+
+        # A queued update whose deadline has already passed falls back at once.
+        sleeps.clear()
+        expired = []
+
+        def expired_probe():
+            expired.append(True)
+            return None
+
+        count_before = len(self.messages(path))
+        events = agy_events_module.AntigravityEvents(path, self.Conversation, "model")
+        try:
+            self.assertIsNone(events._wait(-1.0, expired_probe))
+        finally:
+            events.finish()
+            agy_events_module.monotonic = time.monotonic
+            agy_events_module.sleep = time.sleep
+        self.assertEqual(len(expired), 1)
+        self.assertEqual(sleeps, [])
+        events._writer.close()
+        self.assertEqual(len(self.messages(path)), count_before)
+
+    def test_transcript_refresh_replaces_running_row(self):
+        self.write([{"step_index": 2, "type": "GENERIC", "status": "RUNNING",
+                     "content": "Created At: A\nCompleted At: B\npartial"}])
+        transcript = agy_events_module.Transcript(self.Conversation)
+        self.assertTrue(transcript.refresh())
+        self.assertIsNone(transcript.tool_text(2, "DONE"))
+        time.sleep(0.01)
+        path = self.write([{"step_index": 2, "type": "GENERIC", "status": "DONE",
+                            "content": "Created At: A\nCompleted At: B\ncomplete body"}])
+        stat = path.stat()
+        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1000000))
+        transcript.refresh()
+        self.assertEqual(transcript.tool_text(2, "DONE"), "complete body")
+
+    def test_transcript_rejects_unsafe_conversation_ids(self):
+        brain = self.home / ".gemini" / "antigravity-cli" / "brain"
+        brain.mkdir(parents=True)
+        leaked = [
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE",
+             "thinking": "LEAKED THINKING", "tool_calls": [{"name": "read_file"}]},
+            {"step_index": 2, "type": "GENERIC", "status": "DONE", "content": "LEAKED CONTENT"},
+        ]
+        absolute = self.root / "absolute"
+        for unsafe in ("../other", str(absolute), ".", ".."):
+            with self.subTest(conversation=unsafe):
+                target = brain / unsafe / ".system_generated" / "logs" / "transcript_full.jsonl"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("".join(json.dumps(row) + "\n" for row in leaked),
+                                  encoding="utf-8")
+                path = self.root / ("events-%d.jsonl" % abs(hash(unsafe)))
+                events = agy_events_module.AntigravityEvents(path, unsafe, "model")
+                update = {"conversation_id": unsafe, "step_index": 2, "state": "DONE",
+                          "step_type": "tool", "tool_name": "read_file",
+                          "tool_info": {"name": "read_file", "parameters": {"Path": "/x"},
+                                        "output": "safe fallback"}}
+                events.session(unsafe)
+                events.handle(update, "line", unsafe)
+                events.finish()
+                events._writer.close()
+                self.assertEqual(events._transcripts, {})
+                records = self.messages(path)
+                self.assertEqual([r["type"] for r in records],
+                                 ["session", "tool_call", "tool_result"])
+                self.assertEqual(records[-1]["text"], "safe fallback")
+                self.assertIs(records[-1]["isError"], False)
+                self.assertNotIn("LEAKED", path.read_text(encoding="utf-8"))
 
 if __name__ == "__main__":
     unittest.main()

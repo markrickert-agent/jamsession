@@ -154,6 +154,7 @@ fetch adapters/_jamsession_adapter_common adapters/_jamsession_adapter_common
 fetch adapters/_jamsession_stream.py adapters/_jamsession_stream.py
 fetch adapters/_jamsession_claude_shell.sh adapters/_jamsession_claude_shell.sh
 fetch adapters/_jamsession_events.py adapters/_jamsession_events.py
+fetch adapters/_jamsession_antigravity_events.py adapters/_jamsession_antigravity_events.py
 fetch adapters/_jamsession_devin_acp.py adapters/_jamsession_devin_acp.py
 fetch adapters/_jamsession_codex_control.py adapters/_jamsession_codex_control.py
 for provider in $PROVIDERS; do
@@ -233,6 +234,7 @@ install_file adapters/_jamsession_adapter_common "$ADAPTER_DIR/_jamsession_adapt
 install_file adapters/_jamsession_stream.py "$ADAPTER_DIR/_jamsession_stream.py" 644
 install_file adapters/_jamsession_claude_shell.sh "$ADAPTER_DIR/_jamsession_claude_shell.sh" 444  # shared by every run, so nothing may append to it
 install_file adapters/_jamsession_events.py "$ADAPTER_DIR/_jamsession_events.py" 644
+install_file adapters/_jamsession_antigravity_events.py "$ADAPTER_DIR/_jamsession_antigravity_events.py" 644
 install_file adapters/_jamsession_devin_acp.py "$ADAPTER_DIR/_jamsession_devin_acp.py" 644
 install_file adapters/_jamsession_codex_control.py "$ADAPTER_DIR/_jamsession_codex_control.py" 644
 for provider in $PROVIDERS; do

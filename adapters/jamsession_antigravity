@@ -169,19 +169,16 @@ def main():
     last_resp_idx = None
     delta_steps = set()
     step_text = {}
-    thoughts = {}
-    calls = set()
-    results = set()
     events = None
     if event_path:
-        from _jamsession_stream import open_events
-        events = open_events(event_path, session_hint, model)
+        from _jamsession_antigravity_events import AntigravityEvents
+        events = AntigravityEvents(event_path, session_hint, model)
     emitter = None
     st_f = open(streamed_path, "w", encoding="utf-8") if streaming and streamed_path else None
     try:
         if streaming or event_path:
             from _jamsession_stream import StreamEmitter
-            emitter = StreamEmitter(st_f, events=events, visible=streaming)
+            emitter = StreamEmitter(st_f, visible=streaming)
 
         with open(out_path, "w", encoding="utf-8") as out:
             for line in sys.stdin:
@@ -190,17 +187,17 @@ def main():
                 stripped = line.strip()
                 if not stripped.startswith("{"):
                     if events is not None:
-                        events.raw("stdout", line.rstrip("\n"))
+                        events.raw(line.rstrip("\n"))
                     continue
                 try:
                     obj = json.loads(stripped)
                 except ValueError:
                     if events is not None:
-                        events.raw("stdout", line.rstrip("\n"))
+                        events.raw(line.rstrip("\n"))
                     continue
                 if not isinstance(obj, dict):
                     if events is not None:
-                        events.raw("stdout", line.rstrip("\n"))
+                        events.raw(line.rstrip("\n"))
                     continue
                 if not session_id:
                     cid = obj.get("conversation_id")
@@ -227,6 +224,7 @@ def main():
                     sidx = su.get("step_index")
                     parent_id = su.get("parent_tool_use_id") or obj.get("parent_tool_use_id")
                     done = su.get("state") == "DONE"
+                    message_text = None
                     if stype == "agent_response":
                         if last_resp_idx is not None and sidx != last_resp_idx:
                             emitter.boundary()
@@ -234,158 +232,46 @@ def main():
                         delta = su.get("text_delta")
                         if isinstance(delta, str) and delta:
                             emitter.emit(delta)
-                            if events is not None:
-                                step_text[sidx] = step_text.get(sidx, "") + delta
+                            step_text[sidx] = step_text.get(sidx, "") + delta
                             delta_steps.add(sidx)
                         elif su.get("state") == "DONE" and sidx not in delta_steps:
                             t = su.get("text")
                             if isinstance(t, str) and t:
                                 emitter.emit(t)
                         if done:
-                            completed = step_text.pop(sidx, "")
-                            if not completed and isinstance(su.get("text"), str):
-                                completed = su["text"]
-                            if completed:
-                                emitter.message(completed, parent_id)
-                            emitter.boundary()
+                            message_text = step_text.pop(sidx, "")
+                            if not message_text and isinstance(su.get("text"), str):
+                                message_text = su["text"]
                     elif stype in ("thought", "thinking", "reasoning"):
-                        if events is not None:
-                            delta = su.get("thinking_delta")
-                            if isinstance(delta, str):
-                                thoughts[sidx] = thoughts.get(sidx, "") + delta
-                            if done:
-                                accumulated = thoughts.pop(sidx, "")
-                                text = su.get("thinking") or su.get("text") or accumulated
-                                if isinstance(text, str) and text:
-                                    emitter.thinking(text, parent_id)
-                        emitter.boundary()
-                    elif stype in ("tool_call", "tool_use", "function_call"):
-                        if events is not None:
-                            call = su.get("tool_call") if isinstance(su.get("tool_call"), dict) else su
-                            call_id = call.get("tool_call_id") or call.get("id")
-                            if call_id not in calls:
-                                if events.tool_call(call_id, call.get("tool_name") or call.get("name"),
-                                                    call.get("input", call.get("arguments")), parent_id):
-                                    calls.add(call_id)
-                                else:
-                                    events.raw("stdout", line.rstrip("\n"), parent_id)
-                        emitter.boundary()
-                    elif stype in ("tool_result", "tool_output"):
-                        if events is not None:
-                            result = su.get("tool_result") if isinstance(su.get("tool_result"), dict) else su
-                            text = result.get("text", result.get("output", ""))
-                            if not isinstance(text, str):
-                                text = json.dumps(text)
-                            if not events.tool_result(result.get("tool_call_id") or result.get("call_id"),
-                                                      result.get("is_error"), text, parent_id):
-                                events.raw("stdout", line.rstrip("\n"), parent_id)
                         emitter.boundary()
                     elif stype == "tool":
                         emitter.boundary()
-                        if events is not None:
-                            cid = su.get("conversation_id") or session_id
-                            if (isinstance(cid, str) and cid and isinstance(sidx, int)
-                                    and not isinstance(sidx, bool)):
-                                call_id = f"{cid}:{sidx}"
-                            else:
-                                call_id = None
-                            tool_info = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
-                            raw_name = su.get("tool_name")
-                            if not (isinstance(raw_name, str) and raw_name):
-                                raw_name = tool_info.get("name")
-                            tool_name = raw_name if isinstance(raw_name, str) and raw_name else None
-                            if "parameters" in tool_info:
-                                tool_input = tool_info.get("parameters")
-                            else:
-                                tool_input = tool_info.get("input", tool_info.get("arguments"))
-                            state = su.get("state")
-                            if state == "ACTIVE":
-                                if call_id not in calls:
-                                    if events.tool_call(call_id, tool_name, tool_input, parent_id):
-                                        calls.add(call_id)
-                                    else:
-                                        events.raw("stdout", line.rstrip("\n"), parent_id)
-                            elif state in ("DONE", "ERROR", "FAILED", "CANCELLED", "CANCELED"):
-                                if call_id is None:
-                                    events.raw("stdout", line.rstrip("\n"), parent_id)
-                                elif call_id in results:
-                                    pass
-                                else:
-                                    # A terminal step without its ACTIVE line still needs a call.
-                                    if call_id not in calls:
-                                        if events.tool_call(call_id, tool_name, tool_input, parent_id):
-                                            calls.add(call_id)
-                                        else:
-                                            events.raw("stdout", line.rstrip("\n"), parent_id)
-                                    if call_id in calls:
-                                        if state == "DONE":
-                                            text = tool_info.get("output", "")
-                                            if text is None:
-                                                text = ""
-                                            elif not isinstance(text, str):
-                                                text = json.dumps(text)
-                                            events.tool_result(call_id, False, text, parent_id)
-                                        else:
-                                            err = tool_info.get("error") or su.get("error")
-                                            if isinstance(err, dict):
-                                                message = err.get("message")
-                                                detail = err.get("error")
-                                                if isinstance(message, str) and message:
-                                                    text = message
-                                                elif isinstance(detail, str) and detail:
-                                                    text = detail
-                                                else:
-                                                    text = json.dumps(err)
-                                            elif isinstance(err, str) and err:
-                                                text = err
-                                            elif err is not None:
-                                                text = json.dumps(err)
-                                            elif isinstance(tool_info.get("output"), str) and tool_info.get("output"):
-                                                text = tool_info["output"]
-                                            else:
-                                                text = str(state)
-                                            events.tool_result(call_id, True, text, parent_id)
-                                        results.add(call_id)
-                            else:
-                                events.raw("stdout", line.rstrip("\n"), parent_id)
                     elif stype == "system_message":
                         emitter.boundary()
                     elif stype == "user_input":
                         pass
                     elif stype:
                         emitter.boundary()
-                        if events is not None:
-                            events.raw("stdout", line.rstrip("\n"), parent_id)
-                    elif events is not None:
-                        events.raw("stdout", line.rstrip("\n"), parent_id)
+                    if events is not None:
+                        events.handle(su, line.rstrip("\n"), session_id, parent_id, message_text)
+                    if stype == "agent_response" and done:
+                        emitter.boundary()
                 elif obj.get("event") == "result" or "status" in obj or "response" in obj:
                     record = obj.get("result") if isinstance(obj.get("result"), dict) else obj
-                    usage = record.get("usage") if isinstance(record.get("usage"), dict) else {}
                     if events is not None:
-                        if usage:
-                            events.usage(input_tokens=usage.get("input_tokens"),
-                                         output_tokens=usage.get("output_tokens"),
-                                         cache_read_tokens=usage.get("cache_read_tokens", usage.get("cached_tokens")),
-                                         cache_write_tokens=usage.get("cache_write_tokens"), cost_usd=usage.get("cost_usd"))
-                        if record.get("status") == "SUCCESS":
-                            reply = record.get("response")
-                            if not events.messages and isinstance(reply, str) and reply:
-                                events.message(reply)
-                        else:
-                            error = record.get("error")
-                            if isinstance(error, dict):
-                                error = json.dumps(error)
-                            if isinstance(error, str) and error:
-                                events.error(error)
+                        events.result(record)
                 elif obj.get("event") == "init":
                     pass
                 elif events is not None:
-                    events.raw("stdout", line.rstrip("\n"))
+                    events.raw(line.rstrip("\n"))
             if emitter is not None:
                 emitter.finish()
             if events is not None:
                 events.session()
+                events.finish()
     finally:
+        if events is not None:
+            events.finish()
         if st_f:
             st_f.close()
 
