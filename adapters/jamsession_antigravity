@@ -171,6 +171,7 @@ def main():
     step_text = {}
     thoughts = {}
     calls = set()
+    results = set()
     events = None
     if event_path:
         from _jamsession_stream import open_events
@@ -279,10 +280,84 @@ def main():
                                                       result.get("is_error"), text, parent_id):
                                 events.raw("stdout", line.rstrip("\n"), parent_id)
                         emitter.boundary()
-                    elif stype and stype != "user_input":
+                    elif stype == "tool":
+                        emitter.boundary()
+                        if events is not None:
+                            cid = su.get("conversation_id") or session_id
+                            if (isinstance(cid, str) and cid and isinstance(sidx, int)
+                                    and not isinstance(sidx, bool)):
+                                call_id = f"{cid}:{sidx}"
+                            else:
+                                call_id = None
+                            tool_info = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
+                            raw_name = su.get("tool_name")
+                            if not (isinstance(raw_name, str) and raw_name):
+                                raw_name = tool_info.get("name")
+                            tool_name = raw_name if isinstance(raw_name, str) and raw_name else None
+                            if "parameters" in tool_info:
+                                tool_input = tool_info.get("parameters")
+                            else:
+                                tool_input = tool_info.get("input", tool_info.get("arguments"))
+                            state = su.get("state")
+                            if state == "ACTIVE":
+                                if call_id not in calls:
+                                    if events.tool_call(call_id, tool_name, tool_input, parent_id):
+                                        calls.add(call_id)
+                                    else:
+                                        events.raw("stdout", line.rstrip("\n"), parent_id)
+                            elif state in ("DONE", "ERROR", "FAILED", "CANCELLED", "CANCELED"):
+                                if call_id is None:
+                                    events.raw("stdout", line.rstrip("\n"), parent_id)
+                                elif call_id in results:
+                                    pass
+                                else:
+                                    # A terminal step without its ACTIVE line still needs a call.
+                                    if call_id not in calls:
+                                        if events.tool_call(call_id, tool_name, tool_input, parent_id):
+                                            calls.add(call_id)
+                                        else:
+                                            events.raw("stdout", line.rstrip("\n"), parent_id)
+                                    if call_id in calls:
+                                        if state == "DONE":
+                                            text = tool_info.get("output", "")
+                                            if text is None:
+                                                text = ""
+                                            elif not isinstance(text, str):
+                                                text = json.dumps(text)
+                                            events.tool_result(call_id, False, text, parent_id)
+                                        else:
+                                            err = tool_info.get("error") or su.get("error")
+                                            if isinstance(err, dict):
+                                                message = err.get("message")
+                                                detail = err.get("error")
+                                                if isinstance(message, str) and message:
+                                                    text = message
+                                                elif isinstance(detail, str) and detail:
+                                                    text = detail
+                                                else:
+                                                    text = json.dumps(err)
+                                            elif isinstance(err, str) and err:
+                                                text = err
+                                            elif err is not None:
+                                                text = json.dumps(err)
+                                            elif isinstance(tool_info.get("output"), str) and tool_info.get("output"):
+                                                text = tool_info["output"]
+                                            else:
+                                                text = str(state)
+                                            events.tool_result(call_id, True, text, parent_id)
+                                        results.add(call_id)
+                            else:
+                                events.raw("stdout", line.rstrip("\n"), parent_id)
+                    elif stype == "system_message":
+                        emitter.boundary()
+                    elif stype == "user_input":
+                        pass
+                    elif stype:
                         emitter.boundary()
                         if events is not None:
                             events.raw("stdout", line.rstrip("\n"), parent_id)
+                    elif events is not None:
+                        events.raw("stdout", line.rstrip("\n"), parent_id)
                 elif obj.get("event") == "result" or "status" in obj or "response" in obj:
                     record = obj.get("result") if isinstance(obj.get("result"), dict) else obj
                     usage = record.get("usage") if isinstance(record.get("usage"), dict) else {}
@@ -302,7 +377,7 @@ def main():
                                 error = json.dumps(error)
                             if isinstance(error, str) and error:
                                 events.error(error)
-                elif obj.get("event") in ("step_update", "init"):
+                elif obj.get("event") == "init":
                     pass
                 elif events is not None:
                     events.raw("stdout", line.rstrip("\n"))

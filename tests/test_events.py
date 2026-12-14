@@ -329,5 +329,235 @@ printf '%s\\n' \\
         self.assertEqual(records[transition + 1]["type"], "session")
 
 
+class AntigravityEventAdapterTests(unittest.TestCase):
+    """agy step_update normalization: native tool steps pair up and raw is last resort."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="jamsession-events-agy-")
+        self.root = Path(self.temp.name)
+        self.config = self.root / "jamsession.conf"
+        self.config.write_text("", encoding="utf-8")
+        self.log = self.root / "args"
+        self.bin = self.root / "agy"
+        self.bin.write_text("""#!/usr/bin/env bash
+if [ "${1:-}" = models ]; then
+  printf '%s\\n' 'gemini-4-neon-medium Gemini 4 Neon (Medium)' 'gemini-4-neon-high Gemini 4 Neon (High)'
+  exit 0
+fi
+printf '%s\\n' "$*" >"$FAKE_LOG"
+if [ "${FAKE_AGY_MODE:-default}" = stream ]; then
+  printf '%s\\n' \\
+'{"event":"init","conversation_id":"agy-stream-2","init":{}}' \\
+'{"event":"step_update","step_update":{"conversation_id":"agy-stream-2","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"First "}}' \\
+'{"event":"step_update","step_update":{"conversation_id":"agy-stream-2","step_index":11,"state":"DONE","step_type":"system_message"}}' \\
+'{"event":"step_update","step_update":{"conversation_id":"agy-stream-2","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"Second"}}' \\
+'{"event":"step_update","step_update":{"conversation_id":"agy-stream-2","step_index":12,"state":"DONE"}}' \\
+'{"event":"step_update","step_update":{"conversation_id":"agy-stream-2","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":" tail"}}' \\
+'{"event":"step_update","step_update":{"conversation_id":"agy-stream-2","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"\\n"}}' \\
+'{"event":"result","result":{"conversation_id":"agy-stream-2","status":"SUCCESS","response":"First \\n\\nSecond tail\\n","usage":{"total_tokens":9}}}'
+  exit "${FAKE_EXIT:-0}"
+fi
+printf '%s\\n' \\
+'{"event":"init","conversation_id":"agy-events-1","init":{}}' \\
+'{"event":"step_update","step_update":{"conversation_id":"agy-events-1","step_index":53,"state":"DONE","step_type":"system_message","duration_seconds":0.000220835}}' \\
+'{"event":"step_update","step_update":{"conversation_id":"agy-events-1","step_index":55,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/skills/grill-me/SKILL.md"}}}}'
+if [ -n "${FAKE_AGY_GATE:-}" ]; then
+  while [ ! -e "$FAKE_AGY_GATE" ]; do sleep 0.02; done
+fi
+printf '%s\\n' \\
+'{"event":"step_update","step_update":{"conversation_id":"agy-events-1","step_index":55,"state":"DONE","step_type":"tool","tool_name":"read_file","duration_seconds":0.553880588,"tool_info":{"name":"read_file","parameters":{"Path":"/skills/grill-me/SKILL.md"},"output":"30 lines, 2048 bytes"}}}' \\
+'{"event":"step_update","step_update":{"conversation_id":"agy-events-1","step_index":3,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/workspace/nonexistent.txt"}}}}' \\
+'{"event":"step_update","step_update":{"conversation_id":"agy-events-1","step_index":3,"state":"ERROR","step_type":"tool","tool_name":"read_file","duration_seconds":0.736278315,"tool_info":{"name":"read_file","parameters":{"Path":"/workspace/nonexistent.txt"},"error":{"type":"TOOL_ERROR","message":"file does not exist"}}}}' \\
+'{"event":"step_update","step_update":{"conversation_id":"agy-events-1","step_index":9,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"ls -1 adapters"}}}}' \\
+'{"event":"step_update","step_update":{"conversation_id":"agy-events-1","step_index":9,"state":"DONE","step_type":"tool","tool_name":"run_command","duration_seconds":0.625286454,"tool_info":{"name":"run_command","parameters":{"CommandLine":"ls -1 adapters"},"output":"Command exited with code 0.\\n\\nCommand output:\\nfile1\\n"}}}' \\
+'{"event":"step_update","step_update":{"conversation_id":"agy-events-1","step_index":60,"state":"DONE","step_type":"tool","tool_name":"write_file","tool_info":{"name":"write_file","parameters":{"Path":"out.txt"},"output":"wrote 3 bytes"}}}' \\
+'{"event":"step_update","step_update":{"conversation_id":"agy-events-1","step_index":70,"state":"DONE","step_type":"mystery_event"}}' \\
+'{"event":"step_update","step_update":{"conversation_id":"agy-events-1","step_index":71,"state":"WAITING","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"slow.txt"}}}}' \\
+'{"event":"step_update","step_update":{"conversation_id":"agy-events-1","step_index":80,"state":"DONE","step_type":"tool","tool_info":{"parameters":{"Path":"nameless.txt"},"output":"ignored"}}}' \\
+'{"event":"step_update","step_update":{"conversation_id":"agy-events-1","step_index":81,"state":"ERROR","step_type":"tool","tool_info":{"parameters":{"Path":"nameless.txt"},"error":{"type":"TOOL_ERROR","message":"boom"}}}}' \\
+'{"event":"step_update","step_update":{"conversation_id":"agy-events-1","step_index":82,"state":"ERROR","step_type":"tool","tool_name":"delete_file","tool_info":{"name":"delete_file","parameters":{"Path":"locked.txt"},"error":{"type":"TOOL_ERROR","message":"permission denied"}}}}' \\
+'{"event":"step_update","step_update":{"conversation_id":"agy-events-1","step_index":[],"state":"ACTIVE","step_type":"tool","tool_name":"list_dir","tool_info":{"name":"list_dir","parameters":{"Path":"."}}}}' \\
+'{"event":"step_update","step_update":{"conversation_id":"agy-events-1","step_index":84,"state":"ERROR","step_type":"tool","tool_name":"fetch_url","tool_info":{"name":"fetch_url","parameters":{"url":"http://x"},"error":{"type":"TOOL_ERROR","error":{"message":"nested boom"}}}}}' \\
+'{"event":"step_update","step_update":{"conversation_id":"agy-events-1","step_index":85,"state":"ACTIVE","step_type":"tool","tool_name":"duplicate_tool","tool_info":{"name":"duplicate_tool","parameters":{"n":1}}}}' \\
+'{"event":"step_update","step_update":{"conversation_id":"agy-events-1","step_index":85,"state":"DONE","step_type":"tool","tool_name":"duplicate_tool","tool_info":{"name":"duplicate_tool","parameters":{"n":1},"output":"one"}}}' \\
+'{"event":"step_update","step_update":{"conversation_id":"agy-events-1","step_index":85,"state":"DONE","step_type":"tool","tool_name":"duplicate_tool","tool_info":{"name":"duplicate_tool","parameters":{"n":1},"output":"two"}}}' \\
+'{"event":"step_update","step_update":{"conversation_id":"agy-events-1","step_index":86,"state":"ACTIVE","step_type":"tool","tool_name":true,"tool_info":{"parameters":{"Path":"bool.txt"}}}}' \\
+'{"event":"step_update","step_update":{"conversation_id":"agy-events-1","step_index":87,"state":"FAILED","step_type":"tool","tool_name":"fail_tool","tool_info":{"name":"fail_tool","parameters":{"n":1},"error":"failed hard"}}}' \\
+'{"event":"step_update","step_update":{"conversation_id":"agy-events-1","step_index":88,"state":"CANCELLED","step_type":"tool","tool_name":"cancel_tool","tool_info":{"name":"cancel_tool","parameters":{"n":2}}}}' \\
+'{"event":"step_update","step_update":{"conversation_id":"agy-events-1","step_index":89,"state":"CANCELED","step_type":"tool","tool_name":"canceled_tool","tool_info":{"name":"canceled_tool","parameters":{"n":3}}}}' \\
+'{"event":"step_update","step_update":null}' \\
+'{"event":"result","result":{"conversation_id":"agy-events-1","status":"SUCCESS","response":"Done.","usage":{"input_tokens":11,"output_tokens":5,"cache_read_tokens":7,"cache_write_tokens":3,"cost_usd":0.25,"total_tokens":4321}}}'
+exit "${FAKE_EXIT:-0}"
+""", encoding="utf-8")
+        self.bin.chmod(0o755)
+        self.events = self.root / "events.jsonl"
+        self.base = dict(os.environ)
+        for key in ("JAMSESSION_HOME", "JAMSESSION_ADAPTER_DIR", "JAMSESSION_CLI",
+                    "JAMSESSION_EVENTS", "JAMSESSION_EVENTS_PATH", "JAMSESSION_PROVIDER_CHILD",
+                    "JAMSESSION_ANTIGRAVITY_BIN", "JAMSESSION_STREAM", "JAMSESSION_STREAM_CLI"):
+            self.base.pop(key, None)
+        self.base.update(JAMSESSION_CONFIG=str(self.config),
+                         JAMSESSION_ANTIGRAVITY_BIN=str(self.bin), FAKE_LOG=str(self.log),
+                         JAMSESSION_USAGE_REFRESH="0", JAMSESSION_USAGE_LINE="0",
+                         JAMSESSION_ACCOUNTS=str(self.root / "no-accounts.toml"))
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def run_cli(self, *args):
+        return subprocess.run([str(ROOT / "jamsession"), *args], env=self.base,
+                              capture_output=True, text=True, timeout=60)
+
+    def records(self):
+        return [json.loads(line) for line in self.events.read_text(encoding="utf-8").splitlines()]
+
+    def events_for(self, call_id):
+        return [r for r in self.records() if r.get("callId") == call_id]
+
+    def test_step_updates_map_to_paired_tools_and_unknown_lines_stay_raw(self):
+        result = self.run_cli("run", "--events", str(self.events),
+                              "antigravity", "new", "default", "default", "read", "hi")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "Done.")
+        records = self.records()
+        self.assertEqual(records[0]["type"], "session")
+        self.assertIn("message", [r["type"] for r in records])
+        self.assertIn("usage", [r["type"] for r in records])
+
+        def call(name):
+            return next(r for r in records if r["type"] == "tool_call" and r["name"] == name)
+
+        def answer(call_id):
+            return next(r for r in records if r["type"] == "tool_result" and r["callId"] == call_id)
+
+        read_call = call("read_file")
+        self.assertEqual(read_call["callId"], "agy-events-1:55")
+        self.assertEqual(read_call["input"], {"Path": "/skills/grill-me/SKILL.md"})
+        read_answer = answer("agy-events-1:55")
+        self.assertFalse(read_answer["isError"])
+        self.assertEqual(read_answer["text"], "30 lines, 2048 bytes")
+
+        self.assertTrue(any(r["type"] == "tool_call" and r["callId"] == "agy-events-1:3"
+                            for r in records))
+        failed_call = answer("agy-events-1:3")
+        self.assertTrue(failed_call["isError"])
+        self.assertEqual(failed_call["text"], "file does not exist")
+
+        shell_call = call("run_command")
+        self.assertEqual(shell_call["callId"], "agy-events-1:9")
+        self.assertEqual(shell_call["input"], {"CommandLine": "ls -1 adapters"})
+        shell_answer = answer("agy-events-1:9")
+        self.assertFalse(shell_answer["isError"])
+        self.assertIn("file1", shell_answer["text"])
+
+        orphan_call = call("write_file")
+        orphan_index = records.index(orphan_call)
+        self.assertEqual(orphan_call["callId"], "agy-events-1:60")
+        self.assertEqual(records[orphan_index + 1]["type"], "tool_result")
+        self.assertEqual(records[orphan_index + 1]["callId"], orphan_call["callId"])
+        self.assertFalse(records[orphan_index + 1]["isError"])
+
+        # An ERROR without an earlier ACTIVE line still emits an adjacent pair.
+        retry_call = call("delete_file")
+        retry_index = records.index(retry_call)
+        self.assertEqual(retry_call["callId"], "agy-events-1:82")
+        self.assertEqual(records[retry_index + 1]["type"], "tool_result")
+        self.assertEqual(records[retry_index + 1]["callId"], "agy-events-1:82")
+        self.assertTrue(records[retry_index + 1]["isError"])
+        self.assertEqual(records[retry_index + 1]["text"], "permission denied")
+
+        # A nested error object is still stringified into text.
+        nested = answer("agy-events-1:84")
+        self.assertTrue(nested["isError"])
+        self.assertIsInstance(nested["text"], str)
+        self.assertIn("nested boom", nested["text"])
+
+        # A repeated DONE for the same step keeps a single result.
+        duplicate = self.events_for("agy-events-1:85")
+        self.assertEqual(sum(r["type"] == "tool_call" for r in duplicate), 1, duplicate)
+        self.assertEqual(sum(r["type"] == "tool_result" for r in duplicate), 1, duplicate)
+        self.assertEqual(duplicate[-1]["text"], "one")
+
+        # Alternate terminal states still pair with their call.
+        for call_id, text in (("agy-events-1:87", "failed hard"),
+                              ("agy-events-1:88", "CANCELLED"),
+                              ("agy-events-1:89", "CANCELED")):
+            with self.subTest(call_id=call_id):
+                terminal = self.events_for(call_id)
+                self.assertEqual([r["type"] for r in terminal],
+                                 ["tool_call", "tool_result"], terminal)
+                self.assertTrue(terminal[1]["isError"], terminal)
+                self.assertEqual(terminal[1]["text"], text)
+
+        # Every expected pair is exactly one call and one result.
+        expected = ("agy-events-1:55", "agy-events-1:3", "agy-events-1:9",
+                    "agy-events-1:60", "agy-events-1:82", "agy-events-1:84",
+                    "agy-events-1:85", "agy-events-1:87", "agy-events-1:88",
+                    "agy-events-1:89")
+        for call_id in expected:
+            with self.subTest(call_id=call_id):
+                paired = self.events_for(call_id)
+                self.assertEqual(sum(r["type"] == "tool_call" for r in paired), 1, paired)
+                self.assertEqual(sum(r["type"] == "tool_result" for r in paired), 1, paired)
+        self.assertEqual(sum(r["type"] == "tool_call" for r in records), len(expected))
+        self.assertEqual(sum(r["type"] == "tool_result" for r in records), len(expected))
+
+        # Nameless and non-string-named steps stay raw and never orphan a result.
+        for call_id in ("agy-events-1:80", "agy-events-1:81", "agy-events-1:86"):
+            self.assertEqual(self.events_for(call_id), [])
+
+        raw = [r for r in records if r["type"] == "raw"]
+        self.assertEqual(len(raw), 7, raw)
+        self.assertTrue(all(r["stream"] == "stdout" for r in raw), raw)
+        self.assertTrue(any("mystery_event" in r["line"] for r in raw), raw)
+        self.assertTrue(any('"state":"WAITING"' in r["line"] for r in raw), raw)
+        self.assertTrue(any('"step_index":80' in r["line"] for r in raw), raw)
+        self.assertTrue(any('"step_index":81' in r["line"] for r in raw), raw)
+        self.assertTrue(any('"step_index":86' in r["line"] for r in raw), raw)
+        self.assertTrue(any('"step_index":[]' in r["line"] for r in raw), raw)
+        self.assertTrue(any('"step_update":null' in r["line"] for r in raw), raw)
+        self.assertFalse(any("system_message" in r["line"] for r in raw), raw)
+
+    def test_streamed_stdout_keeps_boundaries_for_system_message_and_skips_missing_step_type(self):
+        self.base["FAKE_AGY_MODE"] = "stream"
+        result = self.run_cli("run", "--stream", "--events", str(self.events),
+                              "antigravity", "new", "default", "default", "read", "hi")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "First \n\nSecond tail\n")
+        raw = [r for r in self.records() if r["type"] == "raw"]
+        self.assertEqual(len(raw), 1, raw)
+        self.assertEqual(raw[0]["stream"], "stdout")
+        self.assertNotIn("step_type", raw[0]["line"])
+
+    def test_active_tool_call_is_flushed_while_provider_still_streams(self):
+        gate = self.root / "gate"
+        command = [str(ROOT / "jamsession"), "run", "--events", str(self.events),
+                   "antigravity", "new", "default", "default", "read", "hi"]
+        with subprocess.Popen(command, env=dict(self.base, FAKE_AGY_GATE=str(gate)),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+            try:
+                deadline = time.monotonic() + 5
+                live = []
+                while time.monotonic() < deadline and process.poll() is None:
+                    if self.events.exists():
+                        live = self.records()
+                        if any(r["type"] == "tool_call" and r["callId"] == "agy-events-1:55"
+                               for r in live):
+                            break
+                    time.sleep(0.02)
+                self.assertIsNone(process.poll())
+                call = next(r for r in live if r["type"] == "tool_call")
+                self.assertEqual(call["name"], "read_file")
+                self.assertEqual(call["input"], {"Path": "/skills/grill-me/SKILL.md"})
+                self.assertFalse(any(r["type"] == "tool_result" for r in live), live)
+            finally:
+                gate.touch()
+                stdout, stderr = process.communicate(timeout=10)
+        self.assertEqual(process.returncode, 0, stderr)
+        self.assertEqual(stdout, b"Done.")
+        self.assertTrue(any(r["type"] == "tool_result" and r["callId"] == "agy-events-1:55"
+                            for r in self.records()))
+
+
 if __name__ == "__main__":
     unittest.main()
