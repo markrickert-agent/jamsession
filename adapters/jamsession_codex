@@ -43,9 +43,11 @@ is a Bash array of native key=value overrides in jamsession.conf. Explicit
 JAMSESSION_CODEX_SANDBOX (read-only/workspace-write/danger-full-access) overrides
 that array. Legacy sandbox=off means
 danger-full-access/never for edit only; on/inherit add no overrides.
-Read always requests read-only, even when sandbox=off. CLI read also forces never;
+Read requests read-only, even when sandbox=off. CLI read also forces never;
 control read retains saved approval/reviewer policy. Managed requirements
 still apply; configuration errors or denials never select weaker settings.
+JAMSESSION_CODEX_READ_SANDBOX=workspace-write keeps read-only/never but makes
+/tmp writable; it uses native CLI resume and never changes edit.
 Control resumes keep saved permissions, including cold-start restoration checks.
 Explicit launch overrides select native CLI resume before connecting to control;
 native Codex validates them. Busy delivery still retains the owner's settings.
@@ -289,8 +291,14 @@ run_agent() {
     read-only|workspace-write|danger-full-access) launch_options+=(-c "sandbox_mode=\"$JAMSESSION_CODEX_SANDBOX\"") ;;
     *) jamsession_die "unsupported JAMSESSION_CODEX_SANDBOX; use inherit, on, off, read-only, workspace-write or danger-full-access" ;;
   esac
+  case "${JAMSESSION_CODEX_READ_SANDBOX:-read-only}" in
+    read-only|workspace-write) ;;
+    *) jamsession_die "unsupported JAMSESSION_CODEX_READ_SANDBOX; use read-only or workspace-write" ;;
+  esac
+  local read_tmp=0
+  [ "$JAMSESSION_ACCESS" != read ] || [ "${JAMSESSION_CODEX_READ_SANDBOX:-read-only}" != workspace-write ] || read_tmp=1
   local control_socket="${JAMSESSION_CODEX_CONTROL_SOCKET:-${CODEX_HOME:-$HOME/.codex}/app-server-control/app-server-control.sock}"
-  if [ "$JAMSESSION_SESSION" != new ] && [ -S "$control_socket" ] && [ "${#launch_options[@]}" -eq 0 ]; then
+  if [ "$JAMSESSION_SESSION" != new ] && [ -S "$control_socket" ] && [ "${#launch_options[@]}" -eq 0 ] && [ "$read_tmp" -eq 0 ]; then
     local python_bin="${JAMSESSION_PYTHON_BIN:-python3}" control_status=0
     command -v "$python_bin" >/dev/null 2>&1 || jamsession_die "Codex control resume needs system Python 3"
     export JAMSESSION_CODEX_CONTROL_SOCKET JAMSESSION_CWD
@@ -329,7 +337,15 @@ run_agent() {
   [ "$JAMSESSION_MODEL" = default ] || command_args+=(-m "$JAMSESSION_MODEL")
   [ "$JAMSESSION_EFFORT" = default ] || command_args+=(-c "model_reasoning_effort=$JAMSESSION_EFFORT")
 
-  if [ "$JAMSESSION_ACCESS" = read ]; then
+  if [ "$read_tmp" -eq 1 ]; then
+    # `-s` would override default_permissions; `-c sandbox_mode` yields to it and
+    # fails closed to read-only if the profile is ever ignored.
+    command_args+=(-c 'sandbox_mode="read-only"' -c 'approval_policy="never"')
+    command_args+=(-c 'default_permissions="jamsession-read-tmp"')
+    command_args+=(-c 'permissions.jamsession-read-tmp.extends=":read-only"')
+    command_args+=(-c 'permissions.jamsession-read-tmp.filesystem={":slash_tmp"="write"}')
+    jamsession_hint "Codex is running in its read-only sandbox with /tmp writable."
+  elif [ "$JAMSESSION_ACCESS" = read ]; then
     if [ "$JAMSESSION_SESSION" = new ]; then
       command_args+=(-s read-only)
     else

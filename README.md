@@ -234,9 +234,15 @@ keeping Gemini and Claude/GPT quota separate. Messaging requires explicit
 ### Codex launch settings
 
 Fresh Codex `edit` runs use the operator's native Codex configuration, not a
-Jam Session workspace-write/never preset. CLI `read` always forces read-only/never,
+Jam Session workspace-write/never preset. CLI `read` forces read-only/never,
 including when the old `JAMSESSION_CODEX_SANDBOX=off` setting is present. Control
 read resumes request read-only while retaining saved approval/reviewer policy.
+
+`JAMSESSION_CODEX_READ_SANDBOX=workspace-write` lets a `read` run write `/tmp`
+(for test fixtures inside an outer sandbox) while the cwd stays read-only. It
+keeps read-only/never and adds a `default_permissions` profile that extends
+`:read-only` with `:slash_tmp` writable. It always uses native CLI resume. The
+default, `read-only`, is unchanged. It never affects `edit`.
 
 Optional overrides in `jamsession.conf`:
 

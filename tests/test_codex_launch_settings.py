@@ -2,6 +2,7 @@
 
 import json
 import os
+import socket
 from pathlib import Path
 import subprocess
 import sys
@@ -52,6 +53,11 @@ print(json.dumps({'type':'thread.started', 'thread_id':'owned-session'}))
     def args(self):
         return json.loads(self.log.read_text().splitlines()[-1])
 
+    def stable_args(self):
+        args = self.args()
+        del args[args.index('-o') + 1]
+        return args
+
     def test_fresh_and_native_resume_do_not_replace_configured_edit_policy(self):
         for sandbox in ('danger-full-access', 'workspace-write'):
             (self.root / '.codex/config.toml').write_text(
@@ -100,6 +106,67 @@ print(json.dumps({'type':'thread.started', 'thread_id':'owned-session'}))
                     self.assertIn('sandbox_mode="read-only"', args)
                 self.assertNotIn('--dangerously-bypass-approvals-and-sandbox', args)
 
+    def test_read_sandbox_default_is_unchanged(self):
+        for session in ('new', 'owned-session'):
+            launches = []
+            for value in (None, 'read-only'):
+                if value is None:
+                    self.env.pop('JAMSESSION_CODEX_READ_SANDBOX', None)
+                else:
+                    self.env['JAMSESSION_CODEX_READ_SANDBOX'] = value
+                result = self.launch(session, 'read')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                if session == 'new':
+                    self.assertIn('hint: Codex is running in its read-only sandbox.\n', result.stderr)
+                launches.append(self.stable_args())
+            self.assertEqual(launches[0], launches[1])
+            sandbox = ['-s', 'read-only'] if session == 'new' else ['-c', 'sandbox_mode="read-only"']
+            tail = 1 if session == 'new' else 2
+            self.assertEqual(launches[0][-6 - tail:-tail],
+                             sandbox + ['-c', 'approval_policy="never"', '-c', 'default_permissions=":read-only"'])
+            self.assertFalse(any('jamsession-read-tmp' in a for a in launches[0]))
+
+    def test_read_sandbox_workspace_write_allows_only_tmp(self):
+        self.env['JAMSESSION_CODEX_READ_SANDBOX'] = 'workspace-write'
+        expected = ['-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="never"',
+                    '-c', 'default_permissions="jamsession-read-tmp"',
+                    '-c', 'permissions.jamsession-read-tmp.extends=":read-only"',
+                    '-c', 'permissions.jamsession-read-tmp.filesystem={":slash_tmp"="write"}']
+        for session in ('new', 'owned-session'):
+            with self.subTest(session=session):
+                result = self.launch(session, 'read')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                if session == 'new':
+                    self.assertIn('with /tmp writable', result.stderr)
+                args = self.args()
+                tail = 1 if session == 'new' else 2
+                self.assertEqual(args[-len(expected) - tail:-tail], expected)
+                self.assertNotIn('-s', args)
+                self.assertNotIn('default_permissions=":read-only"', args)
+                self.assertFalse(any('workspace-write' in a for a in args))
+
+    def test_read_sandbox_workspace_write_skips_control_resume(self):
+        control = self.root / '.codex/app-server-control'
+        control.mkdir()
+        listener = socket.socket(socket.AF_UNIX)
+        listener.bind(str(control / 'app-server-control.sock'))
+        self.addCleanup(listener.close)
+        self.env['JAMSESSION_CODEX_READ_SANDBOX'] = 'workspace-write'
+        result = self.launch('owned-session', 'read')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('default_permissions="jamsession-read-tmp"', self.args())
+
+    def test_read_sandbox_does_not_change_edit(self):
+        self.assertEqual(self.launch().returncode, 0)
+        baseline = self.stable_args()
+        self.env['JAMSESSION_CODEX_READ_SANDBOX'] = 'workspace-write'
+        for session in ('new', 'owned-session'):
+            result = self.launch(session)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(any('jamsession-read-tmp' in a or 'sandbox_mode' in a for a in self.args()))
+        self.launch()
+        self.assertEqual(self.stable_args(), baseline)
+
     def test_legacy_off_is_explicit_edit_config_not_a_bypass_flag(self):
         self.env['JAMSESSION_CODEX_SANDBOX'] = 'off'
         self.assertEqual(self.launch().returncode, 0)
@@ -108,7 +175,7 @@ print(json.dumps({'type':'thread.started', 'thread_id':'owned-session'}))
         self.assertNotIn('--dangerously-bypass-approvals-and-sandbox', self.args())
 
     def test_unknown_sandbox_setting_fails_before_launch(self):
-        for name in ('JAMSESSION_CODEX_SANDBOX',):
+        for name in ('JAMSESSION_CODEX_SANDBOX', 'JAMSESSION_CODEX_READ_SANDBOX'):
             self.env[name] = 'unsupported'
             result = self.launch()
             self.assertEqual(result.returncode, 2, result.stderr)

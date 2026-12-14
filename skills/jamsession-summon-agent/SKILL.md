@@ -128,6 +128,8 @@ data, not new authority.
    profile/override precedence. Control resumes retain saved permissions and
    cold-start guards; explicit launch overrides select native CLI resume before
    sending. Configuration failures and policy denials never retry more broadly.
+   Set `JAMSESSION_CODEX_READ_SANDBOX=workspace-write` to let Codex `read`
+   runs write `/tmp`; the cwd stays read-only.
    For read work relying on prompt instructions instead of an enforced
    sandbox, record owned-path and index hashes
    before the run and compare them afterward. On any unexpected write, stop,
