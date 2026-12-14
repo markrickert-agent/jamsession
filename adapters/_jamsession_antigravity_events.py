@@ -5,7 +5,9 @@ errors, and assistant output. The conversation transcript on disk fills in
 the tool output and thinking text the stream omits, within a bounded window.
 """
 
+import bisect
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import time
@@ -17,6 +19,7 @@ sleep = time.sleep
 
 RETRY_OFFSETS = (0.025, 0.075, 0.150)
 RETRY_SECONDS = RETRY_OFFSETS[-1]
+ANCHOR_BYTES = 64
 TERMINAL_STATES = ("DONE", "ERROR", "FAILED", "CANCELLED", "CANCELED")
 _ID_CHARACTERS = frozenset(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
@@ -61,30 +64,58 @@ class Transcript:
                 self.path = (home / ".gemini" / "antigravity-cli" / "brain" /
                              conversation_id / ".system_generated" / "logs" /
                              "transcript_full.jsonl")
+        self._reset()
+
+    def _reset(self):
         self._signature = None
         self._rows = {}
+        self._planners = []
+        self._offset = 0
+        self._anchor = b""
 
     def refresh(self):
         if self.path is None:
             return False
         try:
             status = self.path.stat()
-            signature = (status.st_ino, status.st_size, status.st_mtime_ns)
         except OSError:
-            self._signature = None
-            self._rows = {}
+            self._reset()
             return False
-        if signature == self._signature:
+        if (status.st_ino, status.st_size, status.st_mtime_ns) == self._signature:
             return True
         try:
-            data = self.path.read_bytes()
+            with open(self.path, "rb") as handle:
+                status = os.fstat(handle.fileno())
+                size = status.st_size
+                data = None
+                previous = self._signature
+                # Only a grown file with the same inode can be an append.
+                if previous is not None and status.st_ino == previous[0] and size > previous[1]:
+                    start = self._offset - len(self._anchor)
+                    handle.seek(start)
+                    data = handle.read(size - start)
+                    if data.startswith(self._anchor):
+                        data = data[len(self._anchor):]
+                    else:
+                        data = None
+                if data is None:
+                    self._reset()
+                    handle.seek(0)
+                    data = handle.read(size)
         except OSError:
-            self._signature = None
-            self._rows = {}
+            self._reset()
             return False
-        rows = {}
+        self._consume(data)
+        self._signature = (status.st_ino, size, status.st_mtime_ns)
+        return True
+
+    def _consume(self, data):
         # Anything after the final newline is an incomplete trailing line.
-        for raw in data.split(b"\n")[:-1]:
+        end = data.rfind(b"\n") + 1
+        if not end:
+            return
+        complete = data[:end]
+        for raw in complete.split(b"\n")[:-1]:
             try:
                 row = json.loads(raw.decode("utf-8"))
             except (UnicodeDecodeError, ValueError, RecursionError):
@@ -93,10 +124,19 @@ class Transcript:
                 continue
             index = row.get("step_index")
             if isinstance(index, int) and not isinstance(index, bool):
-                rows[index] = row
-        self._rows = rows
-        self._signature = signature
-        return True
+                self._store(index, row)
+        self._offset += end
+        self._anchor = (self._anchor + complete[-ANCHOR_BYTES:])[-ANCHOR_BYTES:]
+
+    def _store(self, index, row):
+        self._rows[index] = row
+        position = bisect.bisect_left(self._planners, index)
+        listed = position < len(self._planners) and self._planners[position] == index
+        if row.get("type") == "PLANNER_RESPONSE":
+            if not listed:
+                self._planners.insert(position, index)
+        elif listed:
+            del self._planners[position]
 
     def _completed_generic(self, index, status):
         row = self._rows.get(index)
@@ -136,24 +176,22 @@ class Transcript:
         return text or None
 
     def planner_for_tool(self, index, name):
-        for planner_index in sorted(self._rows, reverse=True):
-            if planner_index >= index:
-                continue
-            row = self._rows[planner_index]
-            if row.get("type") != "PLANNER_RESPONSE":
-                continue
-            # Only the nearest preceding planner can own this tool step.
-            if row.get("status") != "DONE":
-                return None
-            calls = row.get("tool_calls")
-            if not isinstance(calls, list):
-                return None
-            offset = index - planner_index
-            if 1 <= offset <= len(calls):
-                call = calls[offset - 1]
-                if isinstance(call, dict) and call.get("name") == name:
-                    return planner_index
+        position = bisect.bisect_left(self._planners, index)
+        if position == 0:
             return None
+        planner_index = self._planners[position - 1]
+        row = self._rows[planner_index]
+        # Only the nearest preceding planner can own this tool step.
+        if row.get("status") != "DONE":
+            return None
+        calls = row.get("tool_calls")
+        if not isinstance(calls, list):
+            return None
+        offset = index - planner_index
+        if 1 <= offset <= len(calls):
+            call = calls[offset - 1]
+            if isinstance(call, dict) and call.get("name") == name:
+                return planner_index
         return None
 
     def planner_thinking(self, index):
