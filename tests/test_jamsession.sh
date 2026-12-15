@@ -380,7 +380,11 @@ EOF
 
 cat >"$FAKE_BIN/cursor-agent" <<'EOF'
 #!/bin/sh
-if [ "${1:-}" = create-chat ]; then printf '%s\n' cursor-session; exit 0; fi
+if [ "${1:-}" = create-chat ]; then
+  printf '%s\n' create-chat >>"$FAKE_LOG.calls"
+  printf '%s\n' cursor-session
+  exit 0
+fi
 if [ "${1:-}" = --list-models ]; then
   printf '%s\n' 'Available models' \
     'cursor-model - Cursor Model' \
@@ -684,7 +688,80 @@ for name, size in (("p200k", 200 * 1024), ("p1m", 1024 * 1024), ("p4m", 4 * 1024
 (root / "multibyte").write_text("é" * 70000 + "\nend\n", encoding="utf-8")
 (root / "p100001").write_bytes(b"x" * 100001)
 (root / "p150k").write_bytes(b"y" * 150000)
+(root / "small").write_bytes(b"  first line\nsecond \\ line\n\n")
+(root / "nul").write_bytes(b"first\0last")
 PY
+
+cat >"$CUSTOM_HOME/adapters/jamsession_claude" <<'EOF'
+#!/bin/sh
+[ "$6" = - ] && [ -r "$JAMSESSION_PROMPT_FILE" ] || exit 1
+cat >"$FAKE_LOG.stdin"
+printf 'session: stdin-session\n' >&2
+EOF
+chmod 755 "$CUSTOM_HOME/adapters/jamsession_claude"
+mkdir -p "$CUSTOM_HOME/bin"
+cat >"$CUSTOM_HOME/bin/jamsession_accounts.py" <<'PY'
+import os, sys
+if sys.argv[1] == "launch-usage":
+    print("prompt path " + ("exposed" if "JAMSESSION_PROMPT_FILE" in os.environ else "absent"))
+PY
+run_command env JAMSESSION_HOME="$CUSTOM_HOME" FAKE_LOG="$LOG.direct" JAMSESSION_USAGE_LINE=1 \
+  "$ROOT/jamsession" run --prompt-stdin claude new default default edit <"$PROMPT_FIXTURES/p200k"
+check "a standalone adapter receives the direct prompt on stdin" cmp -s "$PROMPT_FIXTURES/p200k" "$LOG.direct.stdin"
+check "the usage helper cannot inherit the prompt path" contains "$stderr_file" "prompt path absent"
+
+printf '[claude.reader]\nenv = { TEST_ACCOUNT = "reader" }\n' >"$PROMPT_FIXTURES/accounts.toml"
+run_command env JAMSESSION_ADAPTER_DIR="$CUSTOM_HOME/adapters" FAKE_LOG="$LOG.recorded" \
+  JAMSESSION_ACCOUNTS="$PROMPT_FIXTURES/accounts.toml" JAMSESSION_SESSION_ACCOUNTS="$PROMPT_FIXTURES/recorded.json" \
+  "$ROOT/jamsession" run --prompt-file "$PROMPT_FIXTURES/p200k" claude:reader new default default edit
+check "the standalone adapter session is recorded" contains "$PROMPT_FIXTURES/recorded.json" stdin-session
+check "a recorded adapter receives the prompt on stdin" cmp -s "$PROMPT_FIXTURES/p200k" "$LOG.recorded.stdin"
+
+: >"$PROMPT_FIXTURES/worksheet.md"
+run_command env JAMSESSION_ADAPTER_DIR="$CUSTOM_HOME/adapters" FAKE_LOG="$LOG.worksheet" \
+  "$ROOT/jamsession" run --worksheet "$PROMPT_FIXTURES/worksheet.md" claude new default default edit - <"$PROMPT_FIXTURES/small"
+check "a worksheet adapter receives the prompt on stdin" cmp -s "$PROMPT_FIXTURES/small" "$LOG.worksheet.stdin"
+check "the worksheet logs the same prompt" contains "$PROMPT_FIXTURES/worksheet.md" 'second \ line'
+
+for alias_kind in same hardlink symlink; do
+  prompt_path="$PROMPT_FIXTURES/$alias_kind"
+  cp "$PROMPT_FIXTURES/small" "$prompt_path"
+  events_path="$prompt_path.events"
+  case "$alias_kind" in
+    same) events_path="$prompt_path" ;;
+    hardlink) ln "$prompt_path" "$events_path" ;;
+    symlink) ln -s "$prompt_path" "$events_path" ;;
+  esac
+  run_command env FAKE_LOG="$LOG.$alias_kind" JAMSESSION_CLAUDE_BIN="$FAKE_BIN/claude" \
+    "$ROOT/jamsession" run --events "$events_path" --prompt-file "$prompt_path" claude new default default edit
+  check "events on the $alias_kind prompt file still succeed" test "$status" -eq 0
+  check "the $alias_kind prompt is copied before events start" cmp -s "$PROMPT_FIXTURES/small" "$LOG.$alias_kind.stdin"
+done
+
+cat >"$FAKE_BIN/codex-busy" <<'EOF'
+#!/bin/sh
+if [ "$1" = queue ]; then printf '%s' "$5" >"$FAKE_LOG.queue"; exit 0; fi
+printf 'Error: thread/resume: thread/resume failed: thread fixture already has an active writer (code -32600)\n' >&2
+exit 1
+EOF
+cat >"$FAKE_BIN/busy-python" <<'EOF'
+#!/bin/sh
+case "$1" in
+  */_jamsession_codex_control.py) cat >"$FAKE_LOG.$3"; exit 4 ;;
+  */jamsession_hooks.py) printf '%s' "$6" >"$FAKE_LOG.inbox"; exit "${INBOX_STATUS:-0}" ;;
+  *) exec python3 "$@" ;;
+esac
+EOF
+chmod 755 "$FAKE_BIN/codex-busy" "$FAKE_BIN/busy-python"
+run_command env FAKE_LOG="$LOG.busy" JAMSESSION_PYTHON_BIN="$FAKE_BIN/busy-python" \
+  JAMSESSION_CODEX_BIN="$FAKE_BIN/codex-busy" JAMSESSION_CODEX_CONTROL_SOCKET="$TEMP_ROOT/no-sock" \
+  "$ROOT/jamsession" run --prompt-file "$PROMPT_FIXTURES/small" codex fixture default default edit
+check "Codex CLI ownership fallback delivers exact text to the inbox" cmp -s "$PROMPT_FIXTURES/small" "$LOG.busy.inbox"
+run_command env FAKE_LOG="$LOG.control" JAMSESSION_PYTHON_BIN="$FAKE_BIN/busy-python" \
+  JAMSESSION_CODEX_BIN="$FAKE_BIN/codex-busy" INBOX_STATUS=3 \
+  "$ROOT/jamsession" run --prompt-stdin codex fixture default default edit <"$PROMPT_FIXTURES/small"
+check "busy Codex control resends the prompt as a message" cmp -s "$PROMPT_FIXTURES/small" "$LOG.control.message"
+check "busy Codex control preserves the prompt in the native queue" cmp -s "$PROMPT_FIXTURES/small" "$LOG.control.queue"
 
 for prompt_size in p200k p1m p4m; do
   rm -f "$LOG.stdin"
@@ -725,6 +802,15 @@ run_command env FAKE_LOG="$LOG" JAMSESSION_COPILOT_BIN="$FAKE_BIN/copilot" \
 check "an argv-only adapter rejects 150 KB without an exec failure" test "$status" -eq 78
 check "the file size error names bytes and the provider limit" \
   contains "$stderr_file" "prompt is 150000 bytes; provider copilot accepts at most 100000 bytes"
+run_command env FAKE_LOG="$LOG.nul" JAMSESSION_COPILOT_BIN="$FAKE_BIN/copilot" \
+  "$ROOT/jamsession" run --prompt-stdin copilot new default default edit <"$PROMPT_FIXTURES/nul"
+check "an argv-only adapter rejects embedded NUL" test "$status" -eq 64
+check "the NUL error names the provider" contains "$stderr_file" "prompt contains NUL bytes; provider copilot needs text"
+check "no truncated prompt reaches the harness" test ! -e "$LOG.nul"
+run_command env FAKE_LOG="$LOG.cursor" JAMSESSION_CURSOR_BIN="$FAKE_BIN/cursor-agent" \
+  "$ROOT/jamsession" run --prompt-file "$PROMPT_FIXTURES/p100001" cursor new default default edit
+check "Cursor rejects an oversized prompt" test "$status" -eq 78
+check "Cursor never creates a chat for a rejected prompt" test ! -e "$LOG.cursor.calls"
 
 FAILOVER_MODELS="$PROMPT_FIXTURES/models.toml"
 cat >"$FAILOVER_MODELS" <<'EOF'
@@ -815,6 +901,51 @@ check "the controlled failure exits before the harness" test "$status" -eq 78
 check "the private prompt directory is deleted on failure" \
   sh -c "test -z \"\$(find '$PROMPT_TMP' -mindepth 1 -maxdepth 1 -name 'jamsession.*' -print -quit)\""
 
+check "SIGTERM interrupts prompt ingestion while stdin stays open" python3 - "$ROOT/jamsession" "$PROMPT_TMP" <<'PY'
+import os, subprocess, sys, time
+from pathlib import Path
+root = Path(sys.argv[2])
+with subprocess.Popen([sys.argv[1], "run", "--prompt-stdin", "claude", "new", "default", "default", "edit"],
+                      stdin=subprocess.PIPE, bufsize=0, env=dict(os.environ, TMPDIR=str(root), JAMSESSION_CLAUDE_BIN="/bin/false")) as run:
+    run.stdin.write(b"partial")
+    for _ in range(200):
+        if any(p.stat().st_size for p in root.glob("jamsession.*/input-prompt")):
+            break
+        time.sleep(.01)
+    else:
+        run.terminate()
+        raise AssertionError("stdin copy never started")
+    run.terminate()
+    assert run.wait(timeout=4) == 130
+    assert not list(root.glob("jamsession.*"))
+    try:
+        run.stdin.write(b"more")
+    except BrokenPipeError:
+        pass
+    else:
+        raise AssertionError("stdin copy still running")
+PY
+
+check "shutdown walks deep trees and refreshes descendants before KILL" bash -s "$ROOT/jamsession" <<'EOF'
+source "$1" version >/dev/null
+ps() {
+  printf '100 %s\n' "$$"
+  if [ -z "$signals" ]; then
+    for pid in {101..111}; do printf '%s %s\n' "$pid" "$((pid - 1))"; done
+  else
+    printf '112 100\n'
+  fi
+}
+kill() {
+  [ "$1" != -0 ] || return 0
+  signals="$signals $1:$2"
+}
+sleep() { :; }
+signals=""
+stop_launch_tree 100
+[[ "$signals" = " -TERM:111 "* && "${signals#* -KILL:}" = "112 -KILL:100" ]]
+EOF
+
 cat >"$FAKE_BIN/claude-slow" <<'EOF'
 #!/bin/sh
 cat >/dev/null
@@ -858,6 +989,30 @@ check "a harness exec failure exits 126" test "$status" -eq 126
 check "a harness exec failure prints the captured stderr" contains "$stderr_file" "Exec format error"
 check "the event error carries the stderr tail" sh -c "grep -Fq 'Exec format error' '$EXEC_EVENTS'"
 check "the event error is not empty" sh -c "! grep -Fq 'status 126: no diagnostic' '$EXEC_EVENTS'"
+
+# Bash retries plain text as shell source after ENOEXEC. Binary data must fail.
+printf '\000invalid binary\n' >"$FAKE_BIN/claude-bad-exec"
+run_command env LC_ALL=C JAMSESSION_CLAUDE_BIN="$FAKE_BIN/claude-bad-exec" \
+  "$ROOT/jamsession" run claude new default default edit prompt
+check "a binary exec failure without events exits 126" test "$status" -eq 126
+check "a binary exec failure without events reports the executable" contains "$stderr_file" "claude-bad-exec"
+
+cat >"$FAKE_BIN/long-diagnostic" <<'EOF'
+#!/bin/sh
+printf 'long diagnostic %0140000d\nlast line\n' 0 >&2
+exit 126
+EOF
+chmod 755 "$FAKE_BIN/long-diagnostic"
+run_command env JAMSESSION_CLAUDE_BIN="$FAKE_BIN/long-diagnostic" \
+  "$ROOT/jamsession" run --events "$EXEC_EVENTS" claude new default default edit prompt
+check "a long diagnostic preserves status 126" test "$status" -eq 126
+check "the 126 event bounds each line and preserves subsequent lines" python3 - "$EXEC_EVENTS" <<'PY'
+import json, sys
+events = map(json.loads, open(sys.argv[1]))
+error = next(event["text"] for event in events if event["type"] == "error" and "status 126:" in event["text"])
+first, last = error.split("status 126: ", 1)[1].splitlines()
+assert first.startswith("long diagnostic") and len(first) <= 2000 and last == "last line"
+PY
 
 WATCH_REPLY="$TEMP_ROOT/watch reply.txt"
 printf 'literal [ready].\n\n' >"$WATCH_REPLY"

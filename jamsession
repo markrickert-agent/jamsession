@@ -146,22 +146,26 @@ make_temp_dir() {
 }
 
 launch_descendant_pids() {
-  local pid="$1" depth="${2:-0}" child
-  [ "$depth" -lt 8 ] || return 0
-  printf '%s\n' "$pid"
-  # pgrep needs sysmond, which can be down. ps still lists parents.
-  for child in $(ps -axo pid=,ppid= | awk -v parent="$pid" '$2 == parent { print $1 }'); do
-    launch_descendant_pids "$child" $((depth + 1))
-  done
+  # Walk a single ps snapshot per signal, then stop children before parents.
+  ps -axo pid=,ppid= | awk -v root="$1" -v launcher="$$" '
+    { children[$2] = children[$2] " " $1 }
+    $1 == root && $2 == launcher { seen[root] = 1; tree[++count] = root }
+    END {
+      for (i = 1; i <= count; i++) {
+        n = split(children[tree[i]], kids)
+        for (j = 1; j <= n; j++)
+          if (!seen[kids[j]]++) tree[++count] = kids[j]
+      }
+      for (i = count; i >= 1; i--) print tree[i]
+    }'
 }
 
 stop_launch_tree() {
   local root="$1" signal pid pids waited alive
   [ -n "$root" ] || return 0
-  pids="$(launch_descendant_pids "$root" | awk 'NF { rows[++count] = $0 } END { for (i = count; i >= 1; i--) print rows[i] }')"
   for signal in TERM KILL; do
-    printf '%s\n' "$pids" | while IFS= read -r pid; do
-      [ -n "$pid" ] || continue
+    pids="$(launch_descendant_pids "$root")"
+    for pid in $pids; do
       kill "-$signal" "$pid" 2>/dev/null || true
     done
     [ "$signal" = TERM ] || break
@@ -655,16 +659,16 @@ resolve_run_prompt() {
   ensure_temp_dir
   JAMSESSION_PROMPT_FILE="$JAMSESSION_TEMP_DIR/input-prompt"
   (umask 077; : >"$JAMSESSION_PROMPT_FILE") || die "could not create a private prompt file"
+  if [ "$source" = positional ] && [ "$value" = - ]; then source=stdin; fi
   case "$source" in
     positional)
-      if [ "$value" = - ]; then
-        cat >"$JAMSESSION_PROMPT_FILE" || die "could not read prompt from stdin"
-      else
-        printf '%s' "$value" >"$JAMSESSION_PROMPT_FILE" || die "could not write the private prompt file"
-      fi
+      printf '%s' "$value" >"$JAMSESSION_PROMPT_FILE" || die "could not write the private prompt file"
       ;;
     stdin)
-      cat >"$JAMSESSION_PROMPT_FILE" || die "could not read prompt from stdin"
+      cat <&0 >"$JAMSESSION_PROMPT_FILE" &
+      LAUNCH_CHILD_PID=$!
+      wait "$LAUNCH_CHILD_PID" || die "could not read prompt from stdin"
+      LAUNCH_CHILD_PID=""
       ;;
     file)
       if [ ! -f "$value" ] || [ ! -r "$value" ] || ! cat >"$JAMSESSION_PROMPT_FILE" <"$value" 2>/dev/null; then
@@ -904,24 +908,14 @@ worksheet_tap() {
 }
 
 run_with_worksheet() {
-  local adapter="$1" provider="$2" status=0 detail prompt_file
+  local adapter="$1" provider="$2" status=0 detail
   shift 2
   ensure_temp_dir
   trap 'refusal_report; clean_temp_dir' EXIT
-  if [ -n "$JAMSESSION_PROMPT_FILE" ]; then
-    prompt_file="$JAMSESSION_PROMPT_FILE"
-  else
-    prompt_file="$JAMSESSION_TEMP_DIR/prompt"
-    if [ "$5" = - ]; then cat >"$prompt_file"; else printf '%s' "$5" >"$prompt_file"; fi
-  fi
   detail="$([ "$1" = new ] && printf new || printf resume) $2 $3 $4 in ${JAMSESSION_CWD:-$PWD}"
-  if [ "$5" = - ]; then
-    { with_account_env "$adapter" run "$@" <"$prompt_file" 2>&1 1>&3 3>&- | worksheet_tap "$WORKSHEET" "$provider" "$detail" "$prompt_file"
-      exit "${PIPESTATUS[0]}"; } 3>&1 &
-  else
-    { with_account_env "$adapter" run "$@" 2>&1 1>&3 3>&- | worksheet_tap "$WORKSHEET" "$provider" "$detail" "$prompt_file"
-      exit "${PIPESTATUS[0]}"; } 3>&1 &
-  fi
+  { with_account_env "$adapter" run "$@" <"$adapter_stdin" 2>&1 1>&3 3>&- |
+      worksheet_tap "$WORKSHEET" "$provider" "$detail" "$JAMSESSION_PROMPT_FILE"
+    exit "${PIPESTATUS[0]}"; } 3>&1 &
   LAUNCH_CHILD_PID=$!
   wait "$LAUNCH_CHILD_PID" || status=$?
   LAUNCH_CHILD_PID=""
@@ -1117,7 +1111,7 @@ note_session_line() {
 launch_prompt_child() {
   local status=0
   trap 'refusal_report; clean_temp_dir' EXIT
-  with_account_env "$@" &
+  with_account_env "$@" <"$adapter_stdin" &
   LAUNCH_CHILD_PID=$!
   wait "$LAUNCH_CHILD_PID" || status=$?
   LAUNCH_CHILD_PID=""
@@ -1160,7 +1154,7 @@ account_session_tap() {
 launch_recorded() {
   local status=0
   trap 'refusal_report; clean_temp_dir' EXIT
-  { with_account_env "$@" 2>&1 1>&3 3>&- | account_session_tap
+  { with_account_env "$@" <"$adapter_stdin" 2>&1 1>&3 3>&- | account_session_tap
     exit "${PIPESTATUS[0]}"; } 3>&1 &
   LAUNCH_CHILD_PID=$!
   wait "$LAUNCH_CHILD_PID" || status=$?
@@ -2073,21 +2067,6 @@ case "$command_name" in
     if [ "$STREAM" -eq 1 ]; then
       export JAMSESSION_STREAM=1 JAMSESSION_STREAM_CLI=1
     fi
-    if [ -n "$EVENTS" ]; then
-      case "$EVENTS" in /*) ;; *) EVENTS="$PWD/$EVENTS" ;; esac
-      if [ "${JAMSESSION_FAILOVER_STEP:-0}" = 1 ]; then
-        export JAMSESSION_EVENTS_PATH="$EVENTS"
-      elif [ -f "$JAMSESSION_ADAPTER_DIR/_jamsession_events.py" ] &&
-           command -v "${JAMSESSION_PYTHON_BIN:-python3}" >/dev/null 2>&1; then
-        if "${JAMSESSION_PYTHON_BIN:-python3}" "$JAMSESSION_ADAPTER_DIR/_jamsession_events.py" initialize "$EVENTS"; then
-          export JAMSESSION_EVENTS_PATH="$EVENTS"
-        fi
-      elif { [ ! -e "$EVENTS" ] || [ -f "$EVENTS" ]; } && { : >"$EVENTS"; } 2>/dev/null; then
-        export JAMSESSION_EVENTS_PATH="$EVENTS"
-      else
-        printf 'warning: cannot write events to %s; continuing without an event transcript\n' "$EVENTS" >&2
-      fi
-    fi
     prompt_source=positional
     positional_prompt=""
     run_args=("$@")
@@ -2124,6 +2103,22 @@ case "$command_name" in
       esac
       positional_prompt="${!#}"
       resolve_run_prompt positional "$positional_prompt"
+    fi
+
+    if [ -n "$EVENTS" ]; then
+      case "$EVENTS" in /*) ;; *) EVENTS="$PWD/$EVENTS" ;; esac
+      if [ "${JAMSESSION_FAILOVER_STEP:-0}" = 1 ]; then
+        export JAMSESSION_EVENTS_PATH="$EVENTS"
+      elif [ -f "$JAMSESSION_ADAPTER_DIR/_jamsession_events.py" ] &&
+           command -v "${JAMSESSION_PYTHON_BIN:-python3}" >/dev/null 2>&1; then
+        if "${JAMSESSION_PYTHON_BIN:-python3}" "$JAMSESSION_ADAPTER_DIR/_jamsession_events.py" initialize "$EVENTS"; then
+          export JAMSESSION_EVENTS_PATH="$EVENTS"
+        fi
+      elif { [ ! -e "$EVENTS" ] || [ -f "$EVENTS" ]; } && { : >"$EVENTS"; } 2>/dev/null; then
+        export JAMSESSION_EVENTS_PATH="$EVENTS"
+      else
+        printf 'warning: cannot write events to %s; continuing without an event transcript\n' "$EVENTS" >&2
+      fi
     fi
 
     # Four arguments name a tier (groups.toml `tiers`) in place of provider, model and effort.
@@ -2164,18 +2159,14 @@ case "$command_name" in
     fi
     export JAMSESSION_REFUSAL_PROVIDER JAMSESSION_REFUSAL_ACCOUNT
     if [ "$REFUSAL_JSON" -eq 1 ] && [ -z "$WORKSHEET" ]; then ensure_temp_dir; fi
-    export JAMSESSION_PROMPT_FILE
     launch_usage_line
+    export JAMSESSION_PROMPT_FILE
+    adapter_stdin=/dev/null
+    [ "${adapter_args[4]}" != - ] || adapter_stdin="$JAMSESSION_PROMPT_FILE"
     if [ -n "$WORKSHEET" ]; then
       run_with_worksheet "$adapter" "$PROVIDER" "${adapter_args[@]}"
     elif [ "$ACCOUNT_RECORD" -eq 1 ]; then
-      if [ "${adapter_args[4]}" = - ]; then
-        launch_recorded "$adapter" run "${adapter_args[@]}" <"$JAMSESSION_PROMPT_FILE"
-      else
-        launch_recorded "$adapter" run "${adapter_args[@]}"
-      fi
-    elif [ "${adapter_args[4]}" = - ]; then
-      launch_exec "$adapter" run "${adapter_args[@]}" <"$JAMSESSION_PROMPT_FILE"
+      launch_recorded "$adapter" run "${adapter_args[@]}"
     else
       launch_exec "$adapter" run "${adapter_args[@]}"
     fi

@@ -456,11 +456,9 @@ queue_busy_run() {
   printf 'delivery: run refused as busy/owned; falling back to native delivery\n' >&2
   printf 'warning: queued work keeps the owner\047s model, effort, workspace and permissions; requested run settings do not apply\n' >&2
   if [ "${1:-control}" = cli ]; then
-    if ! deliver_codex_exec_inbox "$JAMSESSION_SESSION" "$JAMSESSION_PROMPT"; then
-      native_queue "$JAMSESSION_SESSION" "$JAMSESSION_PROMPT" || busy_status=$?
-    fi
+    queue_owned_session message "$JAMSESSION_SESSION" || busy_status=$?
   else
-    deliver_message message "$JAMSESSION_SESSION" "$JAMSESSION_PROMPT" || busy_status=$?
+    send_control_message message "$JAMSESSION_SESSION" || busy_status=$?
   fi
   jamsession_session "$JAMSESSION_SESSION"
   session_size "$JAMSESSION_SESSION"
@@ -490,29 +488,41 @@ native_queue() {
   return "$queue_status"
 }
 
+queue_owned_session() {
+  local intent="$1" session="$2"
+  # Only the inbox and native queue require the prompt in argv.
+  jamsession_choose_prompt_route argv
+  if deliver_codex_exec_inbox "$session" "$JAMSESSION_PROMPT"; then
+    [ "$intent" = message ] || \
+      printf 'delivery: steer unavailable: another process owns the session; sent via inbox hook instead (not steered)\n' >&2
+    return 0
+  fi
+  [ "$intent" = message ] || \
+    printf 'delivery: steer unavailable: another process owns the session; queueing instead (not steered)\n' >&2
+  native_queue "$session" "$JAMSESSION_PROMPT"
+}
+
 deliver_message() {
-  local intent="$1" python_bin="${JAMSESSION_PYTHON_BIN:-python3}" status=0
+  local intent="$1"
   shift
   [ "$intent" != steer ] || [ $# -eq 2 ] || jamsession_die "steer needs <session> <text>"
   jamsession_validate_message "$@"
   jamsession_require_binary
   jamsession_native_message_settings
+  jamsession_write_prompt_input
+  send_control_message "$intent" "$JAMSESSION_MESSAGE_SESSION"
+}
+
+send_control_message() {
+  local intent="$1" session="$2" python_bin="${JAMSESSION_PYTHON_BIN:-python3}" status=0
   command -v "$python_bin" >/dev/null 2>&1 || jamsession_die "Codex messaging needs system Python 3"
   export JAMSESSION_CODEX_CONTROL_SOCKET
-  [ -n "$JAMSESSION_PROMPT_INPUT_FILE" ] || jamsession_write_prompt_input
   "$python_bin" "$ADAPTER_DIR/_jamsession_codex_control.py" \
-    "$JAMSESSION_PROVIDER_BIN" "$intent" "$JAMSESSION_MESSAGE_SESSION" <"$JAMSESSION_PROMPT_INPUT_FILE" || status=$?
+    "$JAMSESSION_PROVIDER_BIN" "$intent" "$session" <"$JAMSESSION_PROMPT_INPUT_FILE" || status=$?
   if [ "$status" -eq 4 ]; then
     # A headless `codex exec` worker owns its session and never consumes `codex queue`;
     # deliver via the user-level inbox hook when wired & trusted, else fall back to queue.
-    if deliver_codex_exec_inbox "$JAMSESSION_MESSAGE_SESSION" "$JAMSESSION_PROMPT"; then
-      [ "$intent" = message ] || \
-        printf 'delivery: steer unavailable: another process owns the session; sent via inbox hook instead (not steered)\n' >&2
-      return 0
-    fi
-    [ "$intent" = message ] || \
-      printf 'delivery: steer unavailable: another process owns the session; queueing instead (not steered)\n' >&2
-    native_queue "$JAMSESSION_MESSAGE_SESSION" "$JAMSESSION_PROMPT"
+    queue_owned_session "$intent" "$session"
     return $?
   fi
   return "$status"

@@ -191,7 +191,11 @@ jamsession_prompt_bytes() {
 
 jamsession_load_prompt_file() {
   [ -n "$JAMSESSION_PROMPT_SOURCE_FILE" ] || return 0
-  IFS= read -r -d '' JAMSESSION_PROMPT <"$JAMSESSION_PROMPT_SOURCE_FILE" || true
+  if IFS= LC_ALL=C read -r -d '' JAMSESSION_PROMPT <"$JAMSESSION_PROMPT_SOURCE_FILE"; then
+    printf 'jamsession_%s: prompt contains NUL bytes; provider %s needs text\n' \
+      "$JAMSESSION_PROVIDER" "$JAMSESSION_PROVIDER" >&2
+    exit 64
+  fi
   if [ -n "$JAMSESSION_PROMPT_READONLY_PREFIX" ]; then
     JAMSESSION_PROMPT="$JAMSESSION_PROMPT_READONLY_PREFIX$JAMSESSION_PROMPT"
   fi
@@ -224,12 +228,12 @@ jamsession_choose_prompt_route() {
     JAMSESSION_PROMPT_ROUTE="$native"
     return 0
   fi
-  jamsession_load_prompt_file
   if [ "$bytes" -gt "$limit" ]; then
     printf 'jamsession_%s: prompt is %s bytes; provider %s accepts at most %s bytes\n' \
       "$JAMSESSION_PROVIDER" "$bytes" "$JAMSESSION_PROVIDER" "$limit" >&2
     exit 78
   fi
+  jamsession_load_prompt_file
   JAMSESSION_PROMPT_ROUTE=argv
 }
 
@@ -601,7 +605,7 @@ jamsession_refusal_status() {
   else
     if [ "$status" -ne 0 ] && jamsession_events_enabled; then
       if [ "$status" -eq 126 ]; then
-        evidence="$(printf '%s\n' "$JAMSESSION_REFUSAL_ERROR_TEXT" | tail -n 20)"
+        evidence="$(printf '%s\n' "$JAMSESSION_REFUSAL_ERROR_TEXT" | tail -n 20 | LC_ALL=C cut -b 1-2000)"
       else
         evidence="$(printf '%s\n' "$JAMSESSION_REFUSAL_TEXT" | grep -m 1 '[^[:space:]]' | cut -c 1-200)"
       fi

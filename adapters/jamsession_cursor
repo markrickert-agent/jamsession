@@ -146,6 +146,7 @@ run_agent() {
     model_args=(--model "$model")
   fi
 
+  jamsession_choose_prompt_route argv
   if [ "$JAMSESSION_SESSION" = new ]; then
     session_id="$("$JAMSESSION_PROVIDER_BIN" create-chat)" || jamsession_die "create-chat failed"
     [ -n "$session_id" ] || jamsession_die "create-chat returned no session identifier"
@@ -153,7 +154,6 @@ run_agent() {
     session_id="$JAMSESSION_SESSION"
   fi
 
-  jamsession_choose_prompt_route argv
   args=(-p --output-format json --trust --workspace "$JAMSESSION_CWD" --resume "$session_id")
   [ "${#model_args[@]}" -eq 0 ] || args+=("${model_args[@]}")
 
