@@ -6,6 +6,7 @@ ADAPTER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=_jamsession_adapter_common
 source "$ADAPTER_DIR/_jamsession_adapter_common"
 jamsession_adapter_setup copilot copilot JAMSESSION_COPILOT_BIN
+JAMSESSION_MAX_ARGV_PROMPT_BYTES=100000
 
 help_text() {
   cat <<'EOF'
@@ -234,6 +235,7 @@ run_agent() {
   jamsession_validate_run "$@"
   jamsession_require_binary
   jamsession_prompt_read_only "Copilot"
+  jamsession_choose_prompt_route argv
 
   local session_id status stream_err=""
   local -a args
@@ -260,7 +262,7 @@ run_agent() {
 
   jamsession_hint "Copilot may run allowed tools without confirmation; path and URL checks remain provider-owned."
   jamsession_session "$session_id"
-  jamsession_make_temp_dir
+  jamsession_ensure_temp_dir
   status=0
   local event_path="${JAMSESSION_EVENTS_ACTIVE:-}" event_visible=0
   if jamsession_json_streaming; then

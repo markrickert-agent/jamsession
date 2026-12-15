@@ -6,6 +6,7 @@ ADAPTER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=_jamsession_adapter_common
 source "$ADAPTER_DIR/_jamsession_adapter_common"
 jamsession_adapter_setup devin devin JAMSESSION_DEVIN_BIN
+JAMSESSION_MAX_ARGV_PROMPT_BYTES=100000
 # A model that refused for its quota is refused at once for an hour, so every launch does not fail on it again.
 DEVIN_EXHAUSTED_DIR="${JAMSESSION_DEVIN_EXHAUSTED_DIR:-${JAMSESSION_HOME:-$HOME/.agents/jamsession}/state}"
 DEVIN_EXHAUSTED_HOLD="${JAMSESSION_DEVIN_EXHAUSTED_HOLD:-3600}"
@@ -167,7 +168,11 @@ devin_acp_rename() {
   case "$title" in
     "Jam Session created this session."*|\
     "Session setup for a Jam Session worker."*)
-      base="$(printf '%s' "$JAMSESSION_PROMPT" | head -n 1 | cut -c 1-80)"
+      if [ -n "$JAMSESSION_PROMPT_EXPORTED_FILE" ]; then
+        base="$(head -n 1 "$JAMSESSION_PROMPT_EXPORTED_FILE" | cut -c 1-80)"
+      else
+        base="$(printf '%s' "$JAMSESSION_PROMPT" | head -n 1 | cut -c 1-80)"
+      fi
       ;;
   esac
   case "$base" in ""|"[auto] "*) return 0 ;; esac
@@ -199,6 +204,7 @@ run_agent() {
     args=(-p --permission-mode dangerous --respect-workspace-trust false)
     jamsession_hint "Devin dangerous mode may run tools beyond the workspace; use a trusted environment."
   fi
+  jamsession_choose_prompt_route file
   [ -z "$model" ] || args+=(--model "$model")
   if [ "$JAMSESSION_SESSION" = new ]; then
     if [ "${JAMSESSION_DEVIN_AUTOMATION:-1}" != 0 ]; then
@@ -216,9 +222,13 @@ run_agent() {
     args+=(--resume "$session_id")
     jamsession_session "$session_id"
   fi
-  args+=(-- "$JAMSESSION_PROMPT")
+  if [ "$JAMSESSION_PROMPT_ROUTE" = file ]; then
+    args+=(--prompt-file "$JAMSESSION_PROMPT_INPUT_FILE")
+  else
+    args+=(-- "$JAMSESSION_PROMPT")
+  fi
 
-  jamsession_make_temp_dir
+  jamsession_ensure_temp_dir
   jamsession_event session '' sessionId="$session_id" model="$JAMSESSION_MODEL"
   status=0
   if jamsession_streaming; then

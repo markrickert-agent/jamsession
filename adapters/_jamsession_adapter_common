@@ -19,6 +19,9 @@ jamsession_adapter_setup() {
   fi
   JAMSESSION_CWD="${JAMSESSION_CWD:-$PWD}"
   unset JAMSESSION_PROMPT_LITERAL
+  # The file is adapter input, not provider configuration; do not leak it into
+  # the harness or a nested Jam Session run.
+  export -n JAMSESSION_PROMPT_FILE 2>/dev/null || true
   JAMSESSION_STREAM_ACTIVE="${JAMSESSION_STREAM:-0}"
   # An explicit CLI --stream flag wins over JAMSESSION_STREAM in jamsession.conf.
   [ "${JAMSESSION_STREAM_CLI:-0}" != 1 ] || JAMSESSION_STREAM_ACTIVE=1
@@ -76,7 +79,7 @@ jamsession_run_provider() {
   if jamsession_events_enabled; then
     "${JAMSESSION_PYTHON_BIN:-python3}" "$ADAPTER_DIR/_jamsession_events.py" capture \
       "$JAMSESSION_EVENTS_ACTIVE" "$stderr_path" "$JAMSESSION_TEMP_DIR/events.ready" "$stdout_mode" \
-      "${session_id:-$JAMSESSION_SESSION}" "$JAMSESSION_MODEL" "$@"
+      "${session_id:-$JAMSESSION_SESSION}" "$JAMSESSION_MODEL" "$@" 2>>"$stderr_path"
   else
     "$@" 2>"$stderr_path"
   fi
@@ -112,12 +115,17 @@ jamsession_clean_temp_dir() {
   JAMSESSION_TEMP_DIR=""
 }
 
-jamsession_make_temp_dir() {
-  jamsession_clean_temp_dir
+jamsession_ensure_temp_dir() {
+  [ -z "$JAMSESSION_TEMP_DIR" ] || return 0
   JAMSESSION_TEMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/jamsession-$JAMSESSION_PROVIDER.XXXXXX")" || \
     jamsession_die "could not create a private temporary directory"
   trap 'jamsession_clean_temp_dir' EXIT
   trap 'jamsession_clean_temp_dir; exit 130' HUP INT TERM
+}
+
+jamsession_make_temp_dir() {
+  jamsession_clean_temp_dir
+  jamsession_ensure_temp_dir
 }
 
 jamsession_die() {
@@ -145,10 +153,84 @@ jamsession_adapter_usage() {
 
 jamsession_read_prompt() {
   JAMSESSION_PROMPT="$1"
-  if [ "$JAMSESSION_PROMPT" = "-" ] && [ "${JAMSESSION_PROMPT_LITERAL:-0}" -eq 0 ]; then
-    JAMSESSION_PROMPT="$(cat)"
+  JAMSESSION_PROMPT_SOURCE_FILE=""
+  JAMSESSION_PROMPT_EXPORTED_FILE=""
+  JAMSESSION_PROMPT_INPUT_FILE=""
+  JAMSESSION_PROMPT_READONLY_PREFIX=""
+  if [ -n "${JAMSESSION_PROMPT_FILE:-}" ]; then
+    JAMSESSION_PROMPT_EXPORTED_FILE="$JAMSESSION_PROMPT_FILE"
   fi
-  [ -n "$JAMSESSION_PROMPT" ] || jamsession_die "prompt must not be empty"
+  if [ "$JAMSESSION_PROMPT" = "-" ] && [ "${JAMSESSION_PROMPT_LITERAL:-0}" -eq 0 ]; then
+    if [ -n "$JAMSESSION_PROMPT_EXPORTED_FILE" ]; then
+      [ -r "$JAMSESSION_PROMPT_EXPORTED_FILE" ] || jamsession_die "cannot read prompt file $JAMSESSION_PROMPT_EXPORTED_FILE"
+      JAMSESSION_PROMPT_SOURCE_FILE="$JAMSESSION_PROMPT_EXPORTED_FILE"
+      JAMSESSION_PROMPT=""
+    else
+      JAMSESSION_PROMPT="$(cat)"
+    fi
+  fi
+  if [ -n "$JAMSESSION_PROMPT_SOURCE_FILE" ]; then
+    [ -s "$JAMSESSION_PROMPT_SOURCE_FILE" ] || jamsession_die "prompt must not be empty"
+  else
+    [ -n "$JAMSESSION_PROMPT" ] || jamsession_die "prompt must not be empty"
+  fi
+}
+
+jamsession_prompt_bytes() {
+  local bytes prefix_bytes=0
+  if [ -n "$JAMSESSION_PROMPT_SOURCE_FILE" ]; then
+    bytes="$(LC_ALL=C wc -c <"$JAMSESSION_PROMPT_SOURCE_FILE" | tr -d '[:space:]')"
+    if [ -n "$JAMSESSION_PROMPT_READONLY_PREFIX" ]; then
+      prefix_bytes="$(printf '%s' "$JAMSESSION_PROMPT_READONLY_PREFIX" | LC_ALL=C wc -c | tr -d '[:space:]')"
+    fi
+  else
+    bytes="$(printf '%s' "$JAMSESSION_PROMPT" | LC_ALL=C wc -c | tr -d '[:space:]')"
+  fi
+  printf '%s\n' "$((bytes + prefix_bytes))"
+}
+
+jamsession_load_prompt_file() {
+  [ -n "$JAMSESSION_PROMPT_SOURCE_FILE" ] || return 0
+  IFS= read -r -d '' JAMSESSION_PROMPT <"$JAMSESSION_PROMPT_SOURCE_FILE" || true
+  if [ -n "$JAMSESSION_PROMPT_READONLY_PREFIX" ]; then
+    JAMSESSION_PROMPT="$JAMSESSION_PROMPT_READONLY_PREFIX$JAMSESSION_PROMPT"
+  fi
+}
+
+# Native stdin/file transports carry exact bytes. Keep small legacy positional
+# prompts in argv, but never let an oversized prompt become an argv member.
+jamsession_write_prompt_input() {
+  local target
+  if [ -n "$JAMSESSION_PROMPT_SOURCE_FILE" ] && [ -z "$JAMSESSION_PROMPT_READONLY_PREFIX" ]; then
+    JAMSESSION_PROMPT_INPUT_FILE="$JAMSESSION_PROMPT_SOURCE_FILE"
+    return 0
+  fi
+  jamsession_ensure_temp_dir
+  target="$JAMSESSION_TEMP_DIR/prompt-input"
+  if [ -n "$JAMSESSION_PROMPT_SOURCE_FILE" ]; then
+    { printf '%s' "$JAMSESSION_PROMPT_READONLY_PREFIX"; cat "$JAMSESSION_PROMPT_SOURCE_FILE"; } >"$target" || \
+      jamsession_die "could not write the effective prompt"
+  else
+    printf '%s' "$JAMSESSION_PROMPT" >"$target" || jamsession_die "could not write the effective prompt"
+  fi
+  JAMSESSION_PROMPT_INPUT_FILE="$target"
+}
+
+jamsession_choose_prompt_route() {
+  local native="$1" limit="${JAMSESSION_MAX_ARGV_PROMPT_BYTES:-100000}" bytes
+  bytes="$(jamsession_prompt_bytes)"
+  [ "$native" = argv ] || jamsession_write_prompt_input
+  if [ "$native" != argv ] && { [ -n "$JAMSESSION_PROMPT_SOURCE_FILE" ] || [ "$bytes" -gt "$limit" ]; }; then
+    JAMSESSION_PROMPT_ROUTE="$native"
+    return 0
+  fi
+  jamsession_load_prompt_file
+  if [ "$bytes" -gt "$limit" ]; then
+    printf 'jamsession_%s: prompt is %s bytes; provider %s accepts at most %s bytes\n' \
+      "$JAMSESSION_PROVIDER" "$bytes" "$JAMSESSION_PROVIDER" "$limit" >&2
+    exit 78
+  fi
+  JAMSESSION_PROMPT_ROUTE=argv
 }
 
 # For adapters without an enforced read-only mode. Do not rely on this
@@ -156,9 +238,15 @@ jamsession_read_prompt() {
 jamsession_prompt_read_only() {
   [ "$JAMSESSION_ACCESS" = read ] || return 0
   printf 'warning: %s cannot guarantee no edits; the agent has been instructed not to make edits.\n' "$1" >&2
-  JAMSESSION_PROMPT="Do not modify, create, delete, rename, format, stage, or commit files; do not run state-changing commands. Use read-only inspection and report findings without applying changes.
+  if [ -n "$JAMSESSION_PROMPT_SOURCE_FILE" ]; then
+    JAMSESSION_PROMPT_READONLY_PREFIX="Do not modify, create, delete, rename, format, stage, or commit files; do not run state-changing commands. Use read-only inspection and report findings without applying changes.
+
+"
+  else
+    JAMSESSION_PROMPT="Do not modify, create, delete, rename, format, stage, or commit files; do not run state-changing commands. Use read-only inspection and report findings without applying changes.
 
 $JAMSESSION_PROMPT"
+  fi
 }
 
 jamsession_validate_run() {
@@ -512,7 +600,11 @@ jamsession_refusal_status() {
     jamsession_emit_refusal limit limit "$(printf '%s' "$evidence" | cut -c 1-200)"
   else
     if [ "$status" -ne 0 ] && jamsession_events_enabled; then
-      evidence="$(printf '%s\n' "$JAMSESSION_REFUSAL_TEXT" | grep -m 1 '[^[:space:]]' | cut -c 1-200)"
+      if [ "$status" -eq 126 ]; then
+        evidence="$(printf '%s\n' "$JAMSESSION_REFUSAL_ERROR_TEXT" | tail -n 20)"
+      else
+        evidence="$(printf '%s\n' "$JAMSESSION_REFUSAL_TEXT" | grep -m 1 '[^[:space:]]' | cut -c 1-200)"
+      fi
       if [ "$status" -eq "$JAMSESSION_REFUSAL_STATUS" ]; then
         jamsession_event error "provider refused: ${evidence:-exit status $status}"
       else

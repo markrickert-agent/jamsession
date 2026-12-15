@@ -6,6 +6,7 @@ ADAPTER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=_jamsession_adapter_common
 source "$ADAPTER_DIR/_jamsession_adapter_common"
 jamsession_adapter_setup muse muse JAMSESSION_MUSE_BIN
+JAMSESSION_MAX_ARGV_PROMPT_BYTES=100000
 
 help_text() {
   cat <<'EOF'
@@ -298,7 +299,8 @@ run_agent() {
 
   local events errors status session_id line final_text session_file event_err printed_session=0
   local -a args
-  jamsession_make_temp_dir
+  jamsession_choose_prompt_route argv
+  jamsession_ensure_temp_dir
   events="$JAMSESSION_TEMP_DIR/events"
   errors="$JAMSESSION_TEMP_DIR/errors"
   args=(exec --json --trust-workspace --disable-approval)

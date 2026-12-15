@@ -6,6 +6,7 @@ ADAPTER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=_jamsession_adapter_common
 source "$ADAPTER_DIR/_jamsession_adapter_common"
 jamsession_adapter_setup claude claude JAMSESSION_CLAUDE_BIN
+JAMSESSION_MAX_ARGV_PROMPT_BYTES=100000
 
 help_text() {
   cat <<'EOF'
@@ -331,8 +332,9 @@ main()
 run_agent() {
   jamsession_validate_run "$@"
   jamsession_require_binary
+  jamsession_choose_prompt_route stdin
 
-  local session_id status provider_output provider_error output_format text_out accounts_py result_err="" streaming=0
+  local session_id status provider_output provider_error output_format text_out accounts_py result_err="" streaming=0 prompt_stdin
   local event_structured=0 event_path="${JAMSESSION_EVENTS_ACTIVE:-}" event_visible=1
   local -a args
   if [ -n "$event_path" ] && command -v "${JAMSESSION_PYTHON_BIN:-python3}" >/dev/null 2>&1; then
@@ -372,10 +374,15 @@ run_agent() {
     session_id="$JAMSESSION_SESSION"
     args+=(--resume "$session_id")
   fi
-  args+=("$JAMSESSION_PROMPT")
+  if [ "$JAMSESSION_PROMPT_ROUTE" = stdin ]; then
+    prompt_stdin="$JAMSESSION_PROMPT_INPUT_FILE"
+  else
+    args+=("$JAMSESSION_PROMPT")
+    prompt_stdin=/dev/null
+  fi
 
   jamsession_session "$session_id"
-  jamsession_make_temp_dir
+  jamsession_ensure_temp_dir
   provider_output="$JAMSESSION_TEMP_DIR/claude.stdout"
   provider_error="$JAMSESSION_TEMP_DIR/claude.stderr"
   status=0
@@ -385,7 +392,7 @@ run_agent() {
     : >"$text_out"
     : >"$result_err"
     [ "$streaming" -eq 1 ] || event_visible=0
-    (cd "$JAMSESSION_CWD" && jamsession_run_provider "$provider_error" structured "$JAMSESSION_PROVIDER_BIN" "${args[@]}" </dev/null) \
+    (cd "$JAMSESSION_CWD" && jamsession_run_provider "$provider_error" structured "$JAMSESSION_PROVIDER_BIN" "${args[@]}" <"$prompt_stdin") \
       | stream_claude_output "$provider_output" "$text_out" "$result_err" "$JAMSESSION_TEMP_DIR/claude.buffered" \
           "$event_path" "$event_visible" "$session_id" "$JAMSESSION_MODEL"
     status=${PIPESTATUS[0]}
@@ -401,7 +408,7 @@ run_agent() {
     fi
     cat "$provider_error" >&2
   else
-    (cd "$JAMSESSION_CWD" && "$JAMSESSION_PROVIDER_BIN" "${args[@]}" </dev/null >"$provider_output" 2>"$provider_error") || status=$?
+    (cd "$JAMSESSION_CWD" && "$JAMSESSION_PROVIDER_BIN" "${args[@]}" <"$prompt_stdin" >"$provider_output" 2>"$provider_error") || status=$?
     # Login sessions stay on text. An API-key run's JSON carries total_cost_usd;
     # the reply is the result text, and the cost is added to this month's spend.
     if [ "$output_format" = json ] && accounts_py="$(claude_accounts_helper)"; then

@@ -54,10 +54,10 @@ usage() {
 jamsession — one small interface for coding-agent CLIs
 
 Usage:
-  jamsession run [--json] [--stream] [--events <path>] [--worksheet <path>] <provider[:account]> <new|session> <model> <effort> <read|edit> <prompt>
-  jamsession run [--stream] [--events <path>] --failover [--allow-lower | --lowest-tier <tier>] [--min-usage <percent>] <provider[:account]> <new|session> <model> <effort> <read|edit> <prompt>
-  jamsession run [--stream] [--events <path>] [--allow-lower | --lowest-tier <tier>] [--avoid=<family,...>] <tier> <new|session> <read|edit> <prompt>
-  jamsession run [--stream] [--events <path>] --route <name> <new|session> <read|edit> <prompt>
+  jamsession run [--json] [--stream] [--events <path>] [--worksheet <path>] [--prompt-file <path> | --prompt-stdin] <provider[:account]> <new|session> <model> <effort> <read|edit> [prompt]
+  jamsession run [--stream] [--events <path>] [--prompt-file <path> | --prompt-stdin] --failover [--allow-lower | --lowest-tier <tier>] [--min-usage <percent>] <provider[:account]> <new|session> <model> <effort> <read|edit> [prompt]
+  jamsession run [--stream] [--events <path>] [--prompt-file <path> | --prompt-stdin] [--allow-lower | --lowest-tier <tier>] [--avoid=<family,...>] <tier> <new|session> <read|edit> [prompt]
+  jamsession run [--stream] [--events <path>] [--prompt-file <path> | --prompt-stdin] --route <name> <new|session> <read|edit> [prompt]
   jamsession route <name> [--json]
   jamsession tiers [<provider> <model> <effort>] [--allow-lower] [--json]
   jamsession message [--worksheet <path>] <provider[:account]> <session> <text> [--resume-with <model> <effort> <read|edit>]
@@ -85,9 +85,13 @@ Usage:
   jamsession uninstall
   jamsession help [command|provider]
 
-The prompt may be `-` to read stdin. Provider output goes to stdout; session
-IDs, session sizes, hints, warnings, and diagnostics go to stderr. Past 250K
-tokens, the size line suggests handing off to a fresh session.
+The prompt may be `-` to read stdin. `--prompt-file <path>` or `--prompt-stdin`
+replaces the positional prompt. Claude and Codex read large prompts from stdin,
+and Devin reads them from `--prompt-file`; Antigravity, Copilot, Cursor, Grok
+and Muse accept at most 100000 prompt bytes because their verified interfaces
+use argv. Provider output goes to stdout; session IDs, session sizes, hints,
+warnings, and diagnostics go to stderr. Past 250K tokens, the size line suggests
+handing off to a fresh session.
 
 `--worksheet` logs each run's session and each message's exact text in the
 worksheet's "## Jam Session log". `recall` searches transcripts for exact lines,
@@ -109,6 +113,10 @@ EOF
 # Temporary files live in a private mktemp directory rather than a predictable
 # path, so a hostile file in a shared /tmp cannot be targeted or substituted.
 JAMSESSION_TEMP_DIR=""
+LAUNCH_CHILD_PID=""
+unset JAMSESSION_PROMPT_FILE
+JAMSESSION_PROMPT_FILE=""
+JAMSESSION_PROMPT_BYTES=0
 if [ "${JAMSESSION_FAILOVER_STEP:-0}" != 1 ]; then unset JAMSESSION_REFUSAL_RESULT; fi
 
 clean_temp_dir() {
@@ -117,10 +125,11 @@ clean_temp_dir() {
   JAMSESSION_TEMP_DIR=""
 }
 
-make_temp_dir() {
-  clean_temp_dir
-  JAMSESSION_TEMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/jamsession.XXXXXX")" || \
-    die "could not create a private temporary directory"
+ensure_temp_dir() {
+  if [ -z "$JAMSESSION_TEMP_DIR" ]; then
+    JAMSESSION_TEMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/jamsession.XXXXXX")" || \
+      die "could not create a private temporary directory"
+  fi
   # A routed attempt already has a private result file owned by the router.
   if [ "$REFUSAL_JSON" -eq 1 ] && [ -z "${JAMSESSION_REFUSAL_RESULT:-}" ]; then
     JAMSESSION_REFUSAL_RESULT="$JAMSESSION_TEMP_DIR/refusal"
@@ -128,7 +137,49 @@ make_temp_dir() {
     : >"$JAMSESSION_REFUSAL_RESULT"
   fi
   trap 'clean_temp_dir' EXIT
-  trap 'clean_temp_dir; exit 130' HUP INT TERM
+  trap 'term_temp_trap' HUP INT TERM
+}
+
+make_temp_dir() {
+  clean_temp_dir
+  ensure_temp_dir
+}
+
+launch_descendant_pids() {
+  local pid="$1" depth="${2:-0}" child
+  [ "$depth" -lt 8 ] || return 0
+  printf '%s\n' "$pid"
+  # pgrep needs sysmond, which can be down. ps still lists parents.
+  for child in $(ps -axo pid=,ppid= | awk -v parent="$pid" '$2 == parent { print $1 }'); do
+    launch_descendant_pids "$child" $((depth + 1))
+  done
+}
+
+stop_launch_tree() {
+  local root="$1" signal pid pids waited alive
+  [ -n "$root" ] || return 0
+  pids="$(launch_descendant_pids "$root" | awk 'NF { rows[++count] = $0 } END { for (i = count; i >= 1; i--) print rows[i] }')"
+  for signal in TERM KILL; do
+    printf '%s\n' "$pids" | while IFS= read -r pid; do
+      [ -n "$pid" ] || continue
+      kill "-$signal" "$pid" 2>/dev/null || true
+    done
+    [ "$signal" = TERM ] || break
+    for waited in 1 2 3 4 5 6 7 8 9 10; do
+      alive=""
+      for pid in $pids; do
+        kill -0 "$pid" 2>/dev/null && alive=1
+      done
+      [ -z "$alive" ] && break
+      sleep 0.1
+    done
+  done
+}
+
+term_temp_trap() {
+  [ -z "$LAUNCH_CHILD_PID" ] || stop_launch_tree "$LAUNCH_CHILD_PID"
+  clean_temp_dir
+  exit 130
 }
 
 # --- refusal records --------------------------------------------------------
@@ -567,9 +618,9 @@ uninstall_command() {
 
 compact_usage() {
   cat >&2 <<'EOF'
-Usage: jamsession run [--json] [--stream] [--worksheet <path>] [--failover [--allow-lower | --lowest-tier <tier>] [--min-usage <n>]] <provider> <new|session> <model> <effort> <read|edit> <prompt>
-       jamsession run [--stream] [--worksheet <path>] <tier> <new|session> <read|edit> <prompt>
-       jamsession run [--stream] [--worksheet <path>] --route <name> <new|session> <read|edit> <prompt>
+Usage: jamsession run [--json] [--stream] [--worksheet <path>] [--prompt-file <path> | --prompt-stdin] [--failover [--allow-lower | --lowest-tier <tier>] [--min-usage <n>]] <provider> <new|session> <model> <effort> <read|edit> [prompt]
+       jamsession run [--stream] [--worksheet <path>] [--prompt-file <path> | --prompt-stdin] <tier> <new|session> <read|edit> [prompt]
+       jamsession run [--stream] [--worksheet <path>] [--prompt-file <path> | --prompt-stdin] --route <name> <new|session> <read|edit> [prompt]
        jamsession route <name> [--json]
        jamsession tiers [<provider> <model> <effort>] [--allow-lower] [--json]
        jamsession <list|which|models|message|steer> <provider> [arguments]
@@ -588,6 +639,42 @@ die() {
   printf 'jamsession: %s\n' "$*" >&2
   compact_usage
   exit 2
+}
+
+die_code() {
+  local status="$1"
+  shift
+  printf 'jamsession: %s\n' "$*" >&2
+  exit "$status"
+}
+
+# Resolve every run prompt once. The file is the byte transport for large
+# prompts; small positional prompts still reach the adapter as argv.
+resolve_run_prompt() {
+  local source="$1" value="${2:-}"
+  ensure_temp_dir
+  JAMSESSION_PROMPT_FILE="$JAMSESSION_TEMP_DIR/input-prompt"
+  (umask 077; : >"$JAMSESSION_PROMPT_FILE") || die "could not create a private prompt file"
+  case "$source" in
+    positional)
+      if [ "$value" = - ]; then
+        cat >"$JAMSESSION_PROMPT_FILE" || die "could not read prompt from stdin"
+      else
+        printf '%s' "$value" >"$JAMSESSION_PROMPT_FILE" || die "could not write the private prompt file"
+      fi
+      ;;
+    stdin)
+      cat >"$JAMSESSION_PROMPT_FILE" || die "could not read prompt from stdin"
+      ;;
+    file)
+      if [ ! -f "$value" ] || [ ! -r "$value" ] || ! cat >"$JAMSESSION_PROMPT_FILE" <"$value" 2>/dev/null; then
+        die_code 66 "cannot read prompt file $value"
+      fi
+      ;;
+  esac
+  chmod 600 "$JAMSESSION_PROMPT_FILE" 2>/dev/null || true
+  JAMSESSION_PROMPT_BYTES="$(LC_ALL=C wc -c <"$JAMSESSION_PROMPT_FILE" | tr -d '[:space:]')"
+  [ "$JAMSESSION_PROMPT_BYTES" -gt 0 ] || die_code 64 "prompt is empty"
 }
 
 # A well-formed request that found nothing. The command contract was correct, so
@@ -819,18 +906,25 @@ worksheet_tap() {
 run_with_worksheet() {
   local adapter="$1" provider="$2" status=0 detail prompt_file
   shift 2
-  make_temp_dir
+  ensure_temp_dir
   trap 'refusal_report; clean_temp_dir' EXIT
-  prompt_file="$JAMSESSION_TEMP_DIR/prompt"
-  if [ "$5" = - ]; then cat >"$prompt_file"; else printf '%s' "$5" >"$prompt_file"; fi
+  if [ -n "$JAMSESSION_PROMPT_FILE" ]; then
+    prompt_file="$JAMSESSION_PROMPT_FILE"
+  else
+    prompt_file="$JAMSESSION_TEMP_DIR/prompt"
+    if [ "$5" = - ]; then cat >"$prompt_file"; else printf '%s' "$5" >"$prompt_file"; fi
+  fi
   detail="$([ "$1" = new ] && printf new || printf resume) $2 $3 $4 in ${JAMSESSION_CWD:-$PWD}"
   if [ "$5" = - ]; then
     { with_account_env "$adapter" run "$@" <"$prompt_file" 2>&1 1>&3 3>&- | worksheet_tap "$WORKSHEET" "$provider" "$detail" "$prompt_file"
-      status=${PIPESTATUS[0]}; } 3>&1
+      exit "${PIPESTATUS[0]}"; } 3>&1 &
   else
     { with_account_env "$adapter" run "$@" 2>&1 1>&3 3>&- | worksheet_tap "$WORKSHEET" "$provider" "$detail" "$prompt_file"
-      status=${PIPESTATUS[0]}; } 3>&1
+      exit "${PIPESTATUS[0]}"; } 3>&1 &
   fi
+  LAUNCH_CHILD_PID=$!
+  wait "$LAUNCH_CHILD_PID" || status=$?
+  LAUNCH_CHILD_PID=""
   exit "$status"
 }
 
@@ -863,12 +957,20 @@ failover_helper() {
 # every candidate refused (a limit, quota or auth failure) or was skipped.
 failover_exec() {
   command -v "${JAMSESSION_PYTHON_BIN:-python3}" >/dev/null 2>&1 || die "$1 needs python3"
-  local helper
+  local helper command_kind="$1" status=0
   helper="$(failover_helper)"
   shift
   # The routing helper owns child records and its own summary; a nested private
   # record path from this shell would make every attempt report on its own.
   unset JAMSESSION_REFUSAL_RESULT JAMSESSION_REFUSAL_PROVIDER JAMSESSION_REFUSAL_ACCOUNT
+  if [ "$command_kind" = run ] && [ -n "$JAMSESSION_PROMPT_FILE" ]; then
+    trap 'refusal_report; clean_temp_dir' EXIT
+    "${JAMSESSION_PYTHON_BIN:-python3}" "$helper" "$@" <"$JAMSESSION_PROMPT_FILE" &
+    LAUNCH_CHILD_PID=$!
+    wait "$LAUNCH_CHILD_PID" || status=$?
+    LAUNCH_CHILD_PID=""
+    exit "$status"
+  fi
   exec "${JAMSESSION_PYTHON_BIN:-python3}" "$helper" "$@"
 }
 
@@ -1012,7 +1114,21 @@ note_session_line() {
     printf 'warning: could not record the session account\n' >&2
 }
 
+launch_prompt_child() {
+  local status=0
+  trap 'refusal_report; clean_temp_dir' EXIT
+  with_account_env "$@" &
+  LAUNCH_CHILD_PID=$!
+  wait "$LAUNCH_CHILD_PID" || status=$?
+  LAUNCH_CHILD_PID=""
+  exit "$status"
+}
+
 launch_exec() {
+  if [ -n "$JAMSESSION_PROMPT_FILE" ]; then
+    launch_prompt_child "$@"
+    return $?
+  fi
   if [ "$REFUSAL_JSON" -eq 1 ]; then
     # A structured refusal needs control back after the child; inherited
     # descriptors still pass the reply and diagnostics through unchanged.
@@ -1045,7 +1161,10 @@ launch_recorded() {
   local status=0
   trap 'refusal_report; clean_temp_dir' EXIT
   { with_account_env "$@" 2>&1 1>&3 3>&- | account_session_tap
-    status=${PIPESTATUS[0]}; } 3>&1
+    exit "${PIPESTATUS[0]}"; } 3>&1 &
+  LAUNCH_CHILD_PID=$!
+  wait "$LAUNCH_CHILD_PID" || status=$?
+  LAUNCH_CHILD_PID=""
   exit "$status"
 }
 
@@ -1456,7 +1575,7 @@ EOF
       ;;
     run)
       cat <<'EOF'
-Usage: jamsession run [--json] [--stream] [--events <path>] [--worksheet <path>] <provider[:account]> <new|session> <model> <effort> <read|edit> <prompt>
+Usage: jamsession run [--json] [--stream] [--events <path>] [--worksheet <path>] [--prompt-file <path> | --prompt-stdin] <provider[:account]> <new|session> <model> <effort> <read|edit> [prompt]
 
 Use `new` to create a session or pass an exact provider-native session ID to
 resume. Use `default` to let the provider choose its model or effort. A model
@@ -1464,7 +1583,12 @@ of `<family>@latest` (opus, fable, sonnet, haiku, sol, astra, terra, luna, grok,
 wonder, spark, neon, swe, swe-flash) resolves to that harness's newest listed ID,
 cached for an hour (JAMSESSION_LATEST_TTL), and prints `model: ... -> <id>`. `read`
 must be enforced by the adapter; `edit` permits unattended workspace changes.
-Pass `-` as the prompt to read stdin.
+Pass `-` as the prompt to read stdin. `--prompt-file <path>` or `--prompt-stdin`
+replaces the positional prompt and is mutually exclusive with it. The CLI keeps
+the bytes in a private 0600 file while the run executes. Claude and Codex read
+large prompts from stdin and Devin reads them from `--prompt-file`; Antigravity,
+Copilot, Cursor, Grok and Muse accept at most 100000 prompt bytes because their
+verified interfaces use argv, and a larger prompt exits 78 before launch.
 `--worksheet` appends the session, settings and exact prompt to the worksheet's
 "## Jam Session log" as soon as the session ID is known (prompts past 4000
 characters are cut; the transcript keeps the full text). A later session can
@@ -1916,6 +2040,9 @@ case "$command_name" in
     EVENTS="${EVENTS_CONFIG:-}"
     [ "${JAMSESSION_FAILOVER_STEP:-0}" != 1 ] || EVENTS="$FAILOVER_EVENTS"
     failover_args=()
+    PROMPT_FILE_OPTION=""
+    PROMPT_STDIN=0
+    ROUTE_REQUESTED=0
     while [ $# -gt 0 ]; do
       case "$1" in
         --stream) STREAM=1; shift ;;
@@ -1923,8 +2050,21 @@ case "$command_name" in
           [ $# -ge 2 ] && [ -n "$2" ] || die "--events needs a path"
           EVENTS="$2"; shift 2 ;;
         --worksheet) worksheet_path "${2:-}"; shift 2 ;;
+        --prompt-file)
+          [ $# -ge 2 ] && [ -n "$2" ] || die "--prompt-file needs a path"
+          [ -z "$PROMPT_FILE_OPTION" ] && [ "$PROMPT_STDIN" -eq 0 ] || \
+            die_code 64 "use exactly one of the positional prompt, --prompt-file or --prompt-stdin"
+          PROMPT_FILE_OPTION="$2"; shift 2 ;;
+        --prompt-stdin)
+          [ -z "$PROMPT_FILE_OPTION" ] && [ "$PROMPT_STDIN" -eq 0 ] || \
+            die_code 64 "use exactly one of the positional prompt, --prompt-file or --prompt-stdin"
+          PROMPT_STDIN=1; shift ;;
         --failover|--allow-lower|--avoid=*) failover_args+=("$1"); shift ;;
-        --min-usage|--route|--lowest-tier|--avoid)
+        --route)
+          [ $# -ge 2 ] || die "$1 needs a value"
+          ROUTE_REQUESTED=1
+          failover_args+=("$1" "$2"); shift 2 ;;
+        --min-usage|--lowest-tier|--avoid)
           [ $# -ge 2 ] || die "$1 needs a value"
           failover_args+=("$1" "$2"); shift 2 ;;
         *) break ;;
@@ -1948,21 +2088,71 @@ case "$command_name" in
         printf 'warning: cannot write events to %s; continuing without an event transcript\n' "$EVENTS" >&2
       fi
     fi
+    prompt_source=positional
+    positional_prompt=""
+    run_args=("$@")
+    if [ -n "$PROMPT_FILE_OPTION" ] || [ "$PROMPT_STDIN" -eq 1 ]; then
+      case $# in
+        6|4) die_code 64 "use exactly one of the positional prompt, --prompt-file or --prompt-stdin" ;;
+        3)
+          [ "$ROUTE_REQUESTED" -eq 0 ] || \
+            die_code 64 "use exactly one of the positional prompt, --prompt-file or --prompt-stdin"
+          ;;
+        5) ;;
+        2)
+          [ "$ROUTE_REQUESTED" -eq 1 ] || \
+            die "run needs [--stream] [--worksheet <path>] [--prompt-file <path> | --prompt-stdin] <provider[:account]> <new|session> <model> <effort> <read|edit> [prompt]"
+          ;;
+        *) die "run needs [--stream] [--worksheet <path>] [--prompt-file <path> | --prompt-stdin] <provider[:account]> <new|session> <model> <effort> <read|edit> [prompt]" ;;
+      esac
+      if [ -n "$PROMPT_FILE_OPTION" ]; then
+        prompt_source=file
+        resolve_run_prompt file "$PROMPT_FILE_OPTION"
+      else
+        prompt_source=stdin
+        resolve_run_prompt stdin
+      fi
+      run_args+=("-")
+    else
+      case $# in
+        6|4) ;;
+        3)
+          [ "$ROUTE_REQUESTED" -eq 1 ] || \
+            die "run needs [--stream] [--worksheet <path>] <provider[:account]> <new|session> <model> <effort> <read|edit> <prompt>"
+          ;;
+        *) die "run needs [--stream] [--worksheet <path>] <provider[:account]> <new|session> <model> <effort> <read|edit> <prompt>" ;;
+      esac
+      positional_prompt="${!#}"
+      resolve_run_prompt positional "$positional_prompt"
+    fi
+
     # Four arguments name a tier (groups.toml `tiers`) in place of provider, model and effort.
-    if [ "${#failover_args[@]}" -gt 0 ] || [ $# -eq 4 ]; then
+    if [ "${#failover_args[@]}" -gt 0 ] || { [ "$prompt_source" = positional ] && [ $# -eq 4 ]; } ||
+      { [ "$prompt_source" != positional ] && [ $# -eq 3 ]; }; then
       [ "$REFUSAL_JSON" -eq 0 ] || failover_args+=(--json)
       [ -z "$WORKSHEET" ] || failover_args+=(--worksheet "$WORKSHEET")
       [ "$STREAM" -eq 0 ] || failover_args+=(--stream)
       JAMSESSION_CLI="$SCRIPT_DIR/$(basename "${BASH_SOURCE[0]}")"
       export JAMSESSION_CLI
-      failover_exec run run ${failover_args[@]+"${failover_args[@]}"} "$@"
+      failover_run_args=("${run_args[@]}")
+      if [ "$prompt_source" = positional ]; then
+        failover_run_args[$((${#failover_run_args[@]} - 1))]="-"
+      fi
+      failover_exec run run ${failover_args[@]+"${failover_args[@]}"} "${failover_run_args[@]}"
     fi
-    [ $# -eq 6 ] || die "run needs [--stream] [--worksheet <path>] <provider[:account]> <new|session> <model> <effort> <read|edit> <prompt>"
-    split_provider "$1"
-    shift
-    case "$4" in read|edit) ;; *) die "access must be read or edit" ;; esac
+    if [ "$prompt_source" = positional ]; then
+      [ $# -eq 6 ] || die "run needs [--stream] [--worksheet <path>] <provider[:account]> <new|session> <model> <effort> <read|edit> <prompt>"
+      if [ "$positional_prompt" = - ] || [ "$JAMSESSION_PROMPT_BYTES" -gt 100000 ]; then
+        run_args[$((${#run_args[@]} - 1))]="-"
+      fi
+    else
+      [ $# -eq 5 ] || die "run needs [--stream] [--worksheet <path>] [--prompt-file <path> | --prompt-stdin] <provider[:account]> <new|session> <model> <effort> <read|edit>"
+    fi
+    split_provider "${run_args[0]}"
+    adapter_args=("${run_args[@]:1}")
+    case "${adapter_args[3]}" in read|edit) ;; *) die "access must be read or edit" ;; esac
     adapter="$(require_adapter "$PROVIDER")"
-    if [ "$1" = new ]; then prepare_account new "$1"; else prepare_account resume "$1"; fi
+    if [ "${adapter_args[0]}" = new ]; then prepare_account new "${adapter_args[0]}"; else prepare_account resume "${adapter_args[0]}"; fi
     JAMSESSION_REFUSAL_PROVIDER="$PROVIDER"
     # Only a configured pool has a name; an unconfigured provider reports @default.
     if [ -n "${RESOLVED_ACCOUNT:-}" ]; then
@@ -1973,14 +2163,21 @@ case "$command_name" in
       JAMSESSION_REFUSAL_ACCOUNT="@default"
     fi
     export JAMSESSION_REFUSAL_PROVIDER JAMSESSION_REFUSAL_ACCOUNT
-    if [ "$REFUSAL_JSON" -eq 1 ] && [ -z "$WORKSHEET" ]; then make_temp_dir; fi
+    if [ "$REFUSAL_JSON" -eq 1 ] && [ -z "$WORKSHEET" ]; then ensure_temp_dir; fi
+    export JAMSESSION_PROMPT_FILE
     launch_usage_line
     if [ -n "$WORKSHEET" ]; then
-      run_with_worksheet "$adapter" "$PROVIDER" "$@"
+      run_with_worksheet "$adapter" "$PROVIDER" "${adapter_args[@]}"
     elif [ "$ACCOUNT_RECORD" -eq 1 ]; then
-      launch_recorded "$adapter" run "$@"
+      if [ "${adapter_args[4]}" = - ]; then
+        launch_recorded "$adapter" run "${adapter_args[@]}" <"$JAMSESSION_PROMPT_FILE"
+      else
+        launch_recorded "$adapter" run "${adapter_args[@]}"
+      fi
+    elif [ "${adapter_args[4]}" = - ]; then
+      launch_exec "$adapter" run "${adapter_args[@]}" <"$JAMSESSION_PROMPT_FILE"
     else
-      launch_exec "$adapter" run "$@"
+      launch_exec "$adapter" run "${adapter_args[@]}"
     fi
     ;;
   route|tiers)

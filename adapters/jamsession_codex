@@ -6,6 +6,7 @@ ADAPTER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=_jamsession_adapter_common
 source "$ADAPTER_DIR/_jamsession_adapter_common"
 jamsession_adapter_setup codex codex JAMSESSION_CODEX_BIN
+JAMSESSION_MAX_ARGV_PROMPT_BYTES=100000
 
 help_text() {
   cat <<'EOF'
@@ -266,6 +267,7 @@ main()
 run_agent() {
   jamsession_validate_run "$@"
   jamsession_require_binary
+  jamsession_choose_prompt_route stdin
 
   [ "$JAMSESSION_SESSION" != "${CODEX_THREAD_ID:-}" ] || \
     jamsession_die "cannot synchronously resume your own live session; use message or steer"
@@ -301,16 +303,16 @@ run_agent() {
   if [ "$JAMSESSION_SESSION" != new ] && [ -S "$control_socket" ] && [ "${#launch_options[@]}" -eq 0 ] && [ "$read_tmp" -eq 0 ]; then
     local python_bin="${JAMSESSION_PYTHON_BIN:-python3}" control_status=0
     command -v "$python_bin" >/dev/null 2>&1 || jamsession_die "Codex control resume needs system Python 3"
-    jamsession_make_temp_dir
+    jamsession_ensure_temp_dir
     : >"$JAMSESSION_TEMP_DIR/control-error"
     export JAMSESSION_CODEX_CONTROL_SOCKET JAMSESSION_CWD
     export JAMSESSION_CODEX_CONTROL_ERROR="$JAMSESSION_TEMP_DIR/control-error"
-    printf '%s' "$JAMSESSION_PROMPT" | (
+    (
       if jamsession_json_streaming; then export JAMSESSION_STREAM=1; fi
       JAMSESSION_CONTROL_EVENTS="$JAMSESSION_EVENTS_ACTIVE" exec "$python_bin" "$ADAPTER_DIR/_jamsession_codex_control.py" \
         "$JAMSESSION_PROVIDER_BIN" run "$JAMSESSION_SESSION" "$JAMSESSION_MODEL" \
         "$JAMSESSION_EFFORT" "$JAMSESSION_ACCESS"
-    ) || control_status=$?
+    ) <"$JAMSESSION_PROMPT_INPUT_FILE" || control_status=$?
     unset JAMSESSION_CODEX_CONTROL_ERROR
     if [ "$control_status" -eq 4 ]; then
       queue_busy_run
@@ -326,9 +328,9 @@ run_agent() {
     printf 'delivery: control server unavailable; using guarded native CLI resume\n' >&2
   fi
 
-  local temp_events temp_last temp_error temp_streamed status session_id line streaming=0 reply_file
+  local temp_events temp_last temp_error temp_streamed status session_id line streaming=0 reply_file prompt_stdin
   local -a command_args
-  jamsession_make_temp_dir
+  jamsession_ensure_temp_dir
   temp_events="$JAMSESSION_TEMP_DIR/events"
   temp_last="$JAMSESSION_TEMP_DIR/last"
   temp_error="$JAMSESSION_TEMP_DIR/error"
@@ -367,16 +369,26 @@ run_agent() {
     command_args=("${launch_options[@]}" "${command_args[@]}")
   fi
 
-  if [ "$JAMSESSION_SESSION" = new ]; then
-    command_args+=("$JAMSESSION_PROMPT")
+  if [ "$JAMSESSION_PROMPT_ROUTE" = stdin ]; then
+    prompt_stdin="$JAMSESSION_PROMPT_INPUT_FILE"
+    if [ "$JAMSESSION_SESSION" = new ]; then
+      command_args+=("-")
+    else
+      command_args+=("$JAMSESSION_SESSION" "-")
+    fi
   else
-    command_args+=("$JAMSESSION_SESSION" "$JAMSESSION_PROMPT")
+    prompt_stdin=/dev/null
+    if [ "$JAMSESSION_SESSION" = new ]; then
+      command_args+=("$JAMSESSION_PROMPT")
+    else
+      command_args+=("$JAMSESSION_SESSION" "$JAMSESSION_PROMPT")
+    fi
   fi
 
   status=0
   if { jamsession_json_streaming || jamsession_events_enabled; } && command -v "${JAMSESSION_PYTHON_BIN:-python3}" >/dev/null 2>&1; then
     if jamsession_json_streaming; then streaming=1; fi
-    (cd "$JAMSESSION_CWD" && jamsession_run_provider "$temp_error" structured "$JAMSESSION_PROVIDER_BIN" "${command_args[@]}" </dev/null) \
+    (cd "$JAMSESSION_CWD" && jamsession_run_provider "$temp_error" structured "$JAMSESSION_PROVIDER_BIN" "${command_args[@]}" <"$prompt_stdin") \
       | stream_codex_output "$temp_events" "$temp_streamed" "$temp_last" "$JAMSESSION_EVENTS_ACTIVE" \
           "$streaming" "$JAMSESSION_SESSION" "$JAMSESSION_MODEL"
     status=${PIPESTATUS[0]}
@@ -388,7 +400,7 @@ run_agent() {
     local id_field='[[:space:]]*"thread_id"[[:space:]]*:[[:space:]]*"([^"\\]+)"[[:space:]]*'
     local event_forward="^[[:space:]]*\{$type_field,$id_field\}[[:space:]]*$"
     local event_reverse="^[[:space:]]*\{$id_field,$type_field\}[[:space:]]*$"
-    (cd "$JAMSESSION_CWD" && "$JAMSESSION_PROVIDER_BIN" "${command_args[@]}" </dev/null 2>"$temp_error") |
+    (cd "$JAMSESSION_CWD" && "$JAMSESSION_PROVIDER_BIN" "${command_args[@]}" <"$prompt_stdin" 2>"$temp_error") |
       while IFS= read -r line || [ -n "$line" ]; do
         printf '%s\n' "$line" >>"$temp_events"
         if [[ "$line" =~ $event_forward ]] || [[ "$line" =~ $event_reverse ]]; then
@@ -487,8 +499,9 @@ deliver_message() {
   jamsession_native_message_settings
   command -v "$python_bin" >/dev/null 2>&1 || jamsession_die "Codex messaging needs system Python 3"
   export JAMSESSION_CODEX_CONTROL_SOCKET
-  printf '%s' "$JAMSESSION_PROMPT" | "$python_bin" "$ADAPTER_DIR/_jamsession_codex_control.py" \
-    "$JAMSESSION_PROVIDER_BIN" "$intent" "$JAMSESSION_MESSAGE_SESSION" || status=$?
+  [ -n "$JAMSESSION_PROMPT_INPUT_FILE" ] || jamsession_write_prompt_input
+  "$python_bin" "$ADAPTER_DIR/_jamsession_codex_control.py" \
+    "$JAMSESSION_PROVIDER_BIN" "$intent" "$JAMSESSION_MESSAGE_SESSION" <"$JAMSESSION_PROMPT_INPUT_FILE" || status=$?
   if [ "$status" -eq 4 ]; then
     # A headless `codex exec` worker owns its session and never consumes `codex queue`;
     # deliver via the user-level inbox hook when wired & trusted, else fall back to queue.

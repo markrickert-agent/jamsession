@@ -158,7 +158,7 @@ def list_models(harness: str) -> str:
     command = [str(adapter), "models"] if adapter.is_file() else [os.environ.get("JAMSESSION_CLI", "jamsession"), "models", harness]
     # Adapters find their helpers through JAMSESSION_HOME, which the CLI normally exports.
     env = dict(os.environ, JAMSESSION_HOME=os.environ.get("JAMSESSION_HOME") or str(Path(adapter_dir).parent))
-    result = subprocess.run(command, capture_output=True, text=True, timeout=120, env=env)
+    result = subprocess.run(command, capture_output=True, text=True, timeout=120, env=env, stdin=subprocess.DEVNULL)
     if result.returncode != 0 or not result.stdout.strip():
         raise Failure(f"{harness} model listing failed")
     return result.stdout
@@ -1049,7 +1049,7 @@ class Usage:
         try:
             print(f"failover: reading {provider} usage to skip low pools", file=sys.stderr)
             text = subprocess.run([self.cli, "usage", provider, "--json"], capture_output=True, text=True,
-                                  timeout=120).stdout
+                                  timeout=120, stdin=subprocess.DEVNULL).stdout
             data = json.loads(text)
             if isinstance(data, dict) and isinstance(data.get("providers"), list):
                 fetched = [row for row in data["providers"] if isinstance(row, dict) and row.get("agent") == provider]

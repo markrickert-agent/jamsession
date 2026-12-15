@@ -336,6 +336,7 @@ if [ "${1:-}" = agents ]; then
   exit "${FAKE_AGENTS_EXIT:-0}"
 fi
 printf '%s\n' "$*" >"$FAKE_LOG"
+cat >"$FAKE_LOG.stdin"
 for last_argument do :; done
 printf '%s' "$last_argument" >"$FAKE_LOG.last"
 case " $* " in
@@ -667,6 +668,196 @@ if command -v sqlite3 >/dev/null 2>&1; then
     JAMSESSION_DEVIN_BIN="$FAKE_BIN/devin" "$ROOT/jamsession" run devin devin-size default default edit prompt
   check "Devin resume reports its latest recorded context" contains "$stderr_file" "session-size: 600 tokens"
 fi
+
+# --- Large prompt transports -------------------------------------------------
+PROMPT_FIXTURES="$TEMP_ROOT/prompt-fixtures"
+mkdir -p "$PROMPT_FIXTURES"
+python3 - "$PROMPT_FIXTURES" <<'PY'
+from pathlib import Path
+import sys
+root = Path(sys.argv[1])
+for name, size in (("p200k", 200 * 1024), ("p1m", 1024 * 1024), ("p4m", 4 * 1024 * 1024)):
+    alphabet = bytes(range(256))
+    body = (name.encode() + b":" + alphabet * (size // 256 + 1))[:size - 1] + b"\n"
+    (root / name).write_bytes(body)
+# 70,000 two-byte characters: over the Linux argv byte cap, under that many characters.
+(root / "multibyte").write_text("é" * 70000 + "\nend\n", encoding="utf-8")
+(root / "p100001").write_bytes(b"x" * 100001)
+(root / "p150k").write_bytes(b"y" * 150000)
+PY
+
+for prompt_size in p200k p1m p4m; do
+  rm -f "$LOG.stdin"
+  run_command env FAKE_LOG="$LOG" JAMSESSION_CLAUDE_BIN="$FAKE_BIN/claude" \
+    "$ROOT/jamsession" run --prompt-file "$PROMPT_FIXTURES/$prompt_size" claude new default default edit
+  check "$prompt_size --prompt-file reaches the harness" test "$status" -eq 0
+  check "$prompt_size --prompt-file is byte exact" cmp -s "$PROMPT_FIXTURES/$prompt_size" "$LOG.stdin"
+  rm -f "$LOG.stdin"
+  run_command env FAKE_LOG="$LOG" JAMSESSION_CLAUDE_BIN="$FAKE_BIN/claude" \
+    "$ROOT/jamsession" run --prompt-stdin claude new default default edit <"$PROMPT_FIXTURES/$prompt_size"
+  check "$prompt_size --prompt-stdin reaches the harness" test "$status" -eq 0
+  check "$prompt_size --prompt-stdin is byte exact" cmp -s "$PROMPT_FIXTURES/$prompt_size" "$LOG.stdin"
+done
+
+check "the multibyte fixture is over the byte cap with fewer characters" python3 - "$PROMPT_FIXTURES/multibyte" <<'PY'
+import sys
+data = open(sys.argv[1], 'rb').read()
+assert len(data) > 131072
+assert len(data.decode('utf-8')) < 131072
+PY
+rm -f "$LOG.stdin"
+run_command env FAKE_LOG="$LOG" JAMSESSION_CLAUDE_BIN="$FAKE_BIN/claude" \
+  "$ROOT/jamsession" run --prompt-file "$PROMPT_FIXTURES/multibyte" claude new default default edit
+check "multibyte --prompt-file reaches the harness byte exact" cmp -s "$PROMPT_FIXTURES/multibyte" "$LOG.stdin"
+rm -f "$LOG.stdin"
+run_command env FAKE_LOG="$LOG" JAMSESSION_CLAUDE_BIN="$FAKE_BIN/claude" \
+  "$ROOT/jamsession" run --prompt-stdin claude new default default edit <"$PROMPT_FIXTURES/multibyte"
+check "multibyte --prompt-stdin reaches the harness byte exact" cmp -s "$PROMPT_FIXTURES/multibyte" "$LOG.stdin"
+
+LARGE_POSITIONAL="$(python3 -c 'print("x" * 100001, end="")')"
+run_command env FAKE_LOG="$LOG" JAMSESSION_COPILOT_BIN="$FAKE_BIN/copilot" \
+  "$ROOT/jamsession" run copilot new default default edit "$LARGE_POSITIONAL"
+check "an argv-only adapter rejects a 100001-byte positional prompt as too large" test "$status" -eq 78
+check "the positional size error names bytes and the provider limit" \
+  contains "$stderr_file" "prompt is 100001 bytes; provider copilot accepts at most 100000 bytes"
+run_command env FAKE_LOG="$LOG" JAMSESSION_COPILOT_BIN="$FAKE_BIN/copilot" \
+  "$ROOT/jamsession" run --prompt-file "$PROMPT_FIXTURES/p150k" copilot new default default edit
+check "an argv-only adapter rejects 150 KB without an exec failure" test "$status" -eq 78
+check "the file size error names bytes and the provider limit" \
+  contains "$stderr_file" "prompt is 150000 bytes; provider copilot accepts at most 100000 bytes"
+
+FAILOVER_MODELS="$PROMPT_FIXTURES/models.toml"
+cat >"$FAILOVER_MODELS" <<'EOF'
+[model.failovertest]
+via = [
+  { harness = "devin", id = "shared-model" },
+  { harness = "claude", id = "shared-model" },
+]
+EOF
+cat >"$FAKE_BIN/devin-failover" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = list ]; then printf 'id,title\n'; exit 0; fi
+file=
+next=0
+for argument in "$@"; do
+  if [ "$next" -eq 1 ]; then file=$argument; next=0; fi
+  [ "$argument" = --prompt-file ] && next=1
+done
+[ -z "$file" ] || cat "$file" >"$FAKE_LOG.devin"
+printf '%s\n' 'error: resource_exhausted: subscription quota used' >&2
+exit 1
+EOF
+chmod 755 "$FAKE_BIN/devin-failover"
+rm -f "$LOG.devin" "$LOG.stdin"
+run_command env FAKE_LOG="$LOG" JAMSESSION_MODELS="$FAILOVER_MODELS" JAMSESSION_DEVIN_AUTOMATION=0 \
+  JAMSESSION_DEVIN_BIN="$FAKE_BIN/devin-failover" JAMSESSION_CLAUDE_BIN="$FAKE_BIN/claude" \
+  "$ROOT/jamsession" run --failover --min-usage 0 --prompt-file "$PROMPT_FIXTURES/p200k" \
+  devin new shared-model default edit
+check "failover reaches the second provider" test "$status" -eq 0
+check "the refusing provider received the prompt" test -s "$LOG.devin"
+check "the fallback provider received the prompt" test -s "$LOG.stdin"
+check "failover reuses identical prompt bytes" cmp -s "$LOG.devin" "$LOG.stdin"
+
+PROMPT_GROUPS="$PROMPT_FIXTURES/groups.toml"
+cat >"$PROMPT_GROUPS" <<'EOF'
+tiers = ["fast"]
+[group.fast]
+rungs = [
+  { provider = "claude", model = "claude-opus-5-5", effort = "medium", meter = false },
+]
+EOF
+PROMPT_ROUTES="$PROMPT_FIXTURES/routes.toml"
+cat >"$PROMPT_ROUTES" <<'EOF'
+[route.quick]
+group = "fast"
+EOF
+rm -f "$LOG.stdin"
+run_command env FAKE_LOG="$LOG" JAMSESSION_GROUPS="$PROMPT_GROUPS" JAMSESSION_ROUTES="$PROMPT_ROUTES" \
+  JAMSESSION_CLAUDE_BIN="$FAKE_BIN/claude" \
+  "$ROOT/jamsession" run --prompt-stdin fast new edit <"$PROMPT_FIXTURES/p200k"
+check "--prompt-stdin works through a tier" test "$status" -eq 0
+check "a tier receives identical prompt bytes" cmp -s "$PROMPT_FIXTURES/p200k" "$LOG.stdin"
+rm -f "$LOG.stdin"
+run_command env FAKE_LOG="$LOG" JAMSESSION_GROUPS="$PROMPT_GROUPS" JAMSESSION_ROUTES="$PROMPT_ROUTES" \
+  JAMSESSION_CLAUDE_BIN="$FAKE_BIN/claude" \
+  "$ROOT/jamsession" run --prompt-file "$PROMPT_FIXTURES/p200k" --route quick new edit
+check "--prompt-file works through a route" test "$status" -eq 0
+check "a route receives identical prompt bytes" cmp -s "$PROMPT_FIXTURES/p200k" "$LOG.stdin"
+
+run_command env FAKE_LOG="$LOG" JAMSESSION_CLAUDE_BIN="$FAKE_BIN/claude" \
+  "$ROOT/jamsession" run --prompt-file "$PROMPT_FIXTURES/p200k" claude new default default edit positional
+check "a positional prompt and --prompt-file are rejected together" test "$status" -eq 64
+check "the two-source error is explicit" \
+  contains "$stderr_file" "use exactly one of the positional prompt, --prompt-file or --prompt-stdin"
+run_command "$ROOT/jamsession" run --prompt-file "$PROMPT_FIXTURES/p200k" --prompt-stdin claude new default default edit
+check "--prompt-file and --prompt-stdin are rejected together" test "$status" -eq 64
+: >"$PROMPT_FIXTURES/empty"
+run_command "$ROOT/jamsession" run --prompt-file "$PROMPT_FIXTURES/empty" claude new default default edit
+check "an empty prompt file is rejected" test "$status" -eq 64
+check "an empty prompt says so" contains "$stderr_file" "prompt is empty"
+run_command "$ROOT/jamsession" run claude new default default edit ''
+check "an empty positional prompt is rejected" test "$status" -eq 64
+run_command "$ROOT/jamsession" run --prompt-file "$PROMPT_FIXTURES/no-such-file" claude new default default edit
+check "an unreadable prompt file exits 66" test "$status" -eq 66
+check "an unreadable prompt file names the path" \
+  contains "$stderr_file" "cannot read prompt file $PROMPT_FIXTURES/no-such-file"
+
+PROMPT_TMP="$TEMP_ROOT/prompt-tmp"
+mkdir -p "$PROMPT_TMP"
+run_command env TMPDIR="$PROMPT_TMP" FAKE_LOG="$LOG" JAMSESSION_CLAUDE_BIN="$FAKE_BIN/claude" \
+  "$ROOT/jamsession" run --prompt-file "$PROMPT_FIXTURES/p200k" claude new default default edit
+check "prompt transport succeeds with a controlled TMPDIR" test "$status" -eq 0
+check "the private prompt directory is deleted on success" \
+  sh -c "test -z \"\$(find '$PROMPT_TMP' -mindepth 1 -maxdepth 1 -name 'jamsession.*' -print -quit)\""
+run_command env TMPDIR="$PROMPT_TMP" FAKE_LOG="$LOG" JAMSESSION_COPILOT_BIN="$FAKE_BIN/copilot" \
+  "$ROOT/jamsession" run --prompt-file "$PROMPT_FIXTURES/p150k" copilot new default default edit
+check "the controlled failure exits before the harness" test "$status" -eq 78
+check "the private prompt directory is deleted on failure" \
+  sh -c "test -z \"\$(find '$PROMPT_TMP' -mindepth 1 -maxdepth 1 -name 'jamsession.*' -print -quit)\""
+
+cat >"$FAKE_BIN/claude-slow" <<'EOF'
+#!/bin/sh
+cat >/dev/null
+sleep 2
+EOF
+chmod 755 "$FAKE_BIN/claude-slow"
+env TMPDIR="$PROMPT_TMP" FAKE_LOG="$LOG" JAMSESSION_CLAUDE_BIN="$FAKE_BIN/claude-slow" \
+  "$ROOT/jamsession" run --prompt-file "$PROMPT_FIXTURES/p200k" claude new default default edit \
+  >"$PROMPT_FIXTURES/slow.out" 2>"$PROMPT_FIXTURES/slow.err" &
+slow_pid=$!
+for _ in {1..100}; do
+  prompt_cli_dir="$(find "$PROMPT_TMP" -mindepth 1 -maxdepth 1 -name 'jamsession.*' -print -quit)"
+  [ -n "$prompt_cli_dir" ] && break
+  sleep 0.02
+done
+check "the private prompt file is mode 0600" python3 - "$prompt_cli_dir/input-prompt" <<'PY'
+import os
+import sys
+assert os.stat(sys.argv[1]).st_mode & 0o777 == 0o600
+PY
+kill -TERM "$slow_pid"
+slow_status=0
+wait "$slow_pid" || slow_status=$?
+for _ in {1..100}; do
+  [ -n "$(find "$PROMPT_TMP" -mindepth 1 -maxdepth 1 -name 'jamsession.*' -print -quit)" ] || break
+  sleep 0.02
+done
+check "SIGTERM stops the waiting run" test "$slow_status" -eq 130
+check "the private prompt directory is deleted on SIGTERM" \
+  sh -c "test -z \"\$(find '$PROMPT_TMP' -mindepth 1 -maxdepth 1 -name 'jamsession.*' -print -quit)\""
+
+cat >"$FAKE_BIN/claude-bad-exec" <<'EOF'
+this is data, not an executable shell script
+EOF
+chmod 755 "$FAKE_BIN/claude-bad-exec"
+EXEC_EVENTS="$PROMPT_FIXTURES/exec-events.jsonl"
+run_command env FAKE_LOG="$LOG" JAMSESSION_CLAUDE_BIN="$FAKE_BIN/claude-bad-exec" \
+  "$ROOT/jamsession" run --events "$EXEC_EVENTS" --prompt-file "$PROMPT_FIXTURES/p200k" \
+  claude new default default edit
+check "a harness exec failure exits 126" test "$status" -eq 126
+check "a harness exec failure prints the captured stderr" contains "$stderr_file" "Exec format error"
+check "the event error carries the stderr tail" sh -c "grep -Fq 'Exec format error' '$EXEC_EVENTS'"
+check "the event error is not empty" sh -c "! grep -Fq 'status 126: no diagnostic' '$EXEC_EVENTS'"
 
 WATCH_REPLY="$TEMP_ROOT/watch reply.txt"
 printf 'literal [ready].\n\n' >"$WATCH_REPLY"
