@@ -1136,6 +1136,7 @@ def refresh_usage_in_background(provider: str) -> bool:
             [str(_usage_helper()), provider, "--json"],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             start_new_session=True, cwd=os.environ.get("JAMSESSION_CWD") or None,
+            env={name: value for name, value in os.environ.items() if name != "JAMSESSION_PROMPT_FILE"},
         )
     except (OSError, AccountError, subprocess.SubprocessError):
         return False
