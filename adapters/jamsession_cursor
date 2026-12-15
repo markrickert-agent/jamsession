@@ -6,6 +6,7 @@ ADAPTER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=_jamsession_adapter_common
 source "$ADAPTER_DIR/_jamsession_adapter_common"
 jamsession_adapter_setup cursor cursor-agent JAMSESSION_CURSOR_BIN
+JAMSESSION_MAX_ARGV_PROMPT_BYTES=100000
 
 help_text() {
   cat <<'EOF'
@@ -152,6 +153,7 @@ run_agent() {
     session_id="$JAMSESSION_SESSION"
   fi
 
+  jamsession_choose_prompt_route argv
   args=(-p --output-format json --trust --workspace "$JAMSESSION_CWD" --resume "$session_id")
   [ "${#model_args[@]}" -eq 0 ] || args+=("${model_args[@]}")
 
@@ -165,7 +167,7 @@ run_agent() {
   args+=("$JAMSESSION_PROMPT")
 
   jamsession_session "$session_id"
-  jamsession_make_temp_dir
+  jamsession_ensure_temp_dir
   jamsession_event session '' sessionId="$session_id" model="$JAMSESSION_MODEL"
   if jamsession_streaming; then
     printf 'warning: cursor does not support streaming; outputting at end\n' >&2

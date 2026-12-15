@@ -70,14 +70,14 @@ Installs to `~/.agents/jamsession/` and links `~/.local/bin/jamsession`. Never t
 ### Run an agent
 
 ```sh
-jamsession run [--json] [--events <path>] <provider[:account]> <new|session> <model> <effort> <read|edit> <prompt>
+jamsession run [--json] [--events <path>] [--prompt-file <path> | --prompt-stdin] <provider[:account]> <new|session> <model> <effort> <read|edit> [prompt]
 
 jamsession run codex new sol@latest high read "Review the current diff."
 jamsession run --events /tmp/run.events.jsonl claude new opus@latest high edit "Implement the requested change."
 jamsession run codex 019abc sol@latest high read "Check the revised diff."
 ```
 
-Every part is required. Pass a session ID instead of `new` to resume, and `-` as the prompt to read stdin. The reply goes to stdout; session IDs, the session's current token size, and diagnostics go to stderr. Past 250K tokens it suggests handing off to a fresh session.
+Provider, session, model, effort, access, and one prompt source are required. Pass a session ID instead of `new` to resume, and `-` as the prompt to read stdin. `--prompt-file <path>` or `--prompt-stdin` replaces the positional prompt and is mutually exclusive with it. The CLI resolves the prompt once into a private 0600 file, so failover attempts receive identical bytes. Claude and Codex read large prompts from stdin, and Devin reads them from `--prompt-file`; Antigravity, Copilot, Cursor, Grok and Muse accept at most 100000 prompt bytes because their verified interfaces use argv, and a larger prompt exits 78 before launch. The reply goes to stdout; session IDs, the session's current token size, and diagnostics go to stderr. Past 250K tokens it suggests handing off to a fresh session.
 
 `--events <path>` writes a separate transcript for provider, tier, `--route`, and `--failover` runs. Combine it with `--stream` or `--worksheet` as needed. `JAMSESSION_EVENTS=<path>` supplies the default destination. The flag takes precedence. Stdout still carries the buffered final reply or the existing `--stream` output. Exit codes, stderr diagnostics, usage accounting, and failover rules stay the same.
 

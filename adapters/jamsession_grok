@@ -6,6 +6,7 @@ ADAPTER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=_jamsession_adapter_common
 source "$ADAPTER_DIR/_jamsession_adapter_common"
 jamsession_adapter_setup grok grok JAMSESSION_GROK_BIN
+JAMSESSION_MAX_ARGV_PROMPT_BYTES=100000
 export GROK_UNIFY_ASK="${GROK_UNIFY_ASK:-0}"
 
 # A spent Grok Build balance (HTTP 402) is a refusal, remembered for an hour so
@@ -233,6 +234,7 @@ run_agent() {
     exit "$JAMSESSION_REFUSAL_STATUS"
   fi
   jamsession_prompt_read_only "Grok"
+  jamsession_choose_prompt_route argv
   args=(-p "$JAMSESSION_PROMPT" --cwd "$JAMSESSION_CWD" --output-format streaming-json)
   if [ "$JAMSESSION_ACCESS" = read ]; then
     args+=(--permission-mode dontAsk)
@@ -257,7 +259,7 @@ run_agent() {
   fi
 
   jamsession_session "$session_id"
-  jamsession_make_temp_dir
+  jamsession_ensure_temp_dir
   status=0
   local event_path="${JAMSESSION_EVENTS_ACTIVE:-}" event_visible=0
   if { jamsession_json_streaming || jamsession_events_enabled; } && command -v "${JAMSESSION_PYTHON_BIN:-python3}" >/dev/null 2>&1; then

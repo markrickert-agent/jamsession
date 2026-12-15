@@ -6,6 +6,7 @@ ADAPTER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=_jamsession_adapter_common
 source "$ADAPTER_DIR/_jamsession_adapter_common"
 jamsession_adapter_setup antigravity agy JAMSESSION_ANTIGRAVITY_BIN
+JAMSESSION_MAX_ARGV_PROMPT_BYTES=100000
 
 help_text() {
   cat <<'EOF'
@@ -373,6 +374,7 @@ run_agent() {
   local -a args
   jamsession_json_streaming && streaming=1
   jamsession_prompt_read_only "Antigravity"
+  jamsession_choose_prompt_route argv
   args=(-p "$JAMSESSION_PROMPT" --output-format stream-json)
   if [ "$JAMSESSION_ACCESS" = edit ]; then
     args+=(--mode accept-edits --dangerously-skip-permissions)
@@ -391,7 +393,7 @@ run_agent() {
     printed_session=1
   fi
 
-  jamsession_make_temp_dir
+  jamsession_ensure_temp_dir
   provider_output="$JAMSESSION_TEMP_DIR/antigravity.stdout"
   provider_error="$JAMSESSION_TEMP_DIR/antigravity.stderr"
   session_file="$JAMSESSION_TEMP_DIR/antigravity.session"
