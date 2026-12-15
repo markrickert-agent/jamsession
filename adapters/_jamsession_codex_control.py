@@ -32,6 +32,18 @@ class SafeguardStop(ControlError):
     """OpenAI's safeguards ended the turn. The adapter names it; nothing retries it."""
 
 
+def capture_control_error(error):
+    """Leave confirmed failure evidence for the adapter's shared classifier."""
+    path = os.environ.get("JAMSESSION_CODEX_CONTROL_ERROR")
+    if not path:
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as capture:
+            capture.write(str(error) + "\n")
+    except OSError:
+        pass
+
+
 class RpcError(ControlError):
     def __init__(self, error):
         super().__init__(error.get("message", "Codex rejected the request"))
@@ -715,11 +727,13 @@ def main():
         if error.code == -32600 and "already has an active writer" in str(error):
             print("delivery: another process owns this session; no prompt was sent", file=sys.stderr)
             return 4
+        capture_control_error(error)
         print("jamsession_codex: " + str(error), file=sys.stderr)
         print("Session discovery failed; no session was resumed or message sent." if sys.argv[2] == "list"
               else "No fallback or retry was attempted; inspect the target before resending.", file=sys.stderr)
         return 2
     except (ControlError, OSError, ValueError, KeyError, TypeError) as error:
+        capture_control_error(error)
         print("jamsession_codex: " + str(error), file=sys.stderr)
         print("Session discovery failed; no session was resumed or message sent." if sys.argv[2] == "list"
               else "No fallback or retry was attempted; inspect the target before resending.", file=sys.stderr)

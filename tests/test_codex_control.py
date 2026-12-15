@@ -117,6 +117,12 @@ class Peer(socketserver.BaseRequestHandler):
                         return
                     if self.server.scenario == "stalled":
                         continue
+                    if self.server.scenario == "auth_failed":
+                        self.send({"method": "turn/completed", "params": {
+                            "threadId": "fixture", "turn": {"id": "t1", "status": "failed", "error": {
+                                "message": "401 Unauthorized: Your authentication token has expired (token_expired)"}},
+                        }})
+                        return
                     if self.server.stream_events is not None:
                         for ev in self.server.stream_events:
                             if ev == "WAIT_GATE":
@@ -782,6 +788,14 @@ class ControlTests(unittest.TestCase):
             self.assertIn(message, result.stderr)
             self.assertEqual(self.methods().count("turn/start"), 1)
             self.assertFalse((self.path / "cli-calls").exists())
+
+    def test_control_resume_reports_terminal_auth_without_queueing(self):
+        self.peer.scenario = "auth_failed"
+        result = self.cli("run", "codex", "fixture", "model", "high", "edit", "continue")
+        self.assertEqual(result.returncode, 75, result.stderr)
+        self.assertIn("refusal: auth: ", result.stderr)
+        self.assertEqual(self.methods(), ["thread/read", "thread/resume", "turn/start"])
+        self.assertFalse((self.path / "cli-calls").exists())
 
     def test_run_denial_or_lost_ack_never_becomes_a_queue(self):
         for scenario in ("denied", "lost_ack"):

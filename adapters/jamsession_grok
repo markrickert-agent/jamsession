@@ -228,9 +228,8 @@ run_agent() {
   local -a args
   since="$(head -n 1 "$GROK_NO_CREDIT_MARK" 2>/dev/null)"
   if [[ "$since" =~ ^[0-9]+$ ]] && [ $(( $(date +%s) - since )) -lt "$GROK_NO_CREDIT_HOLD" ]; then
-    printf 'refusal: limit: Grok usage balance exhausted (remembered; retried after an hour)\n' >&2
     jamsession_event session '' sessionId="$JAMSESSION_SESSION" model="$JAMSESSION_MODEL"
-    jamsession_event error 'Grok usage balance exhausted (remembered; retried after an hour)'
+    jamsession_emit_refusal limit limit 'Grok usage balance exhausted (remembered; retried after an hour)'
     exit "$JAMSESSION_REFUSAL_STATUS"
   fi
   jamsession_prompt_read_only "Grok"
@@ -277,12 +276,18 @@ run_agent() {
     cat "$JAMSESSION_TEMP_DIR/out"
   fi
   cat "$JAMSESSION_TEMP_DIR/err" >&2
+  # Auth evidence wins over a simultaneous balance or rate-limit marker, so a
+  # rejected login is never remembered as a spent balance.
+  local auth_evidence=0
+  if [ "$status" -ne 0 ]; then
+    jamsession_refusal_select "$status" "$JAMSESSION_TEMP_DIR/out" "$JAMSESSION_TEMP_DIR/err" "$JAMSESSION_TEMP_DIR/stream"
+    jamsession_auth_code >/dev/null && auth_evidence=1
+  fi
   status="$(jamsession_refusal_status "$status" "$JAMSESSION_TEMP_DIR/out" "$JAMSESSION_TEMP_DIR/err" "$JAMSESSION_TEMP_DIR/stream")"
-  if [ "$status" -ne 0 ] && { grep -Eiq -- "$GROK_NO_CREDIT" "$JAMSESSION_TEMP_DIR/err" ||
+  if [ "$status" -ne 0 ] && [ "$auth_evidence" -eq 0 ] && { grep -Eiq -- "$GROK_NO_CREDIT" "$JAMSESSION_TEMP_DIR/err" ||
       tail -n 5 "$JAMSESSION_TEMP_DIR/stream" | grep -Eiq -- "$GROK_NO_CREDIT"; }; then
     mkdir -p "$(dirname "$GROK_NO_CREDIT_MARK")" && date +%s >"$GROK_NO_CREDIT_MARK"
-    printf 'refusal: limit: Grok usage balance exhausted\n' >&2
-    jamsession_event error 'Grok usage balance exhausted'
+    jamsession_emit_refusal limit limit 'Grok usage balance exhausted'
     status="$JAMSESSION_REFUSAL_STATUS"
   elif [ "$status" -eq 0 ] && grep -q '[^[:space:]]' "$JAMSESSION_TEMP_DIR/out"; then
     rm -f "$GROK_NO_CREDIT_MARK"
