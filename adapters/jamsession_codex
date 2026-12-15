@@ -301,13 +301,17 @@ run_agent() {
   if [ "$JAMSESSION_SESSION" != new ] && [ -S "$control_socket" ] && [ "${#launch_options[@]}" -eq 0 ] && [ "$read_tmp" -eq 0 ]; then
     local python_bin="${JAMSESSION_PYTHON_BIN:-python3}" control_status=0
     command -v "$python_bin" >/dev/null 2>&1 || jamsession_die "Codex control resume needs system Python 3"
+    jamsession_make_temp_dir
+    : >"$JAMSESSION_TEMP_DIR/control-error"
     export JAMSESSION_CODEX_CONTROL_SOCKET JAMSESSION_CWD
+    export JAMSESSION_CODEX_CONTROL_ERROR="$JAMSESSION_TEMP_DIR/control-error"
     printf '%s' "$JAMSESSION_PROMPT" | (
       if jamsession_json_streaming; then export JAMSESSION_STREAM=1; fi
       JAMSESSION_CONTROL_EVENTS="$JAMSESSION_EVENTS_ACTIVE" exec "$python_bin" "$ADAPTER_DIR/_jamsession_codex_control.py" \
         "$JAMSESSION_PROVIDER_BIN" run "$JAMSESSION_SESSION" "$JAMSESSION_MODEL" \
         "$JAMSESSION_EFFORT" "$JAMSESSION_ACCESS"
     ) || control_status=$?
+    unset JAMSESSION_CODEX_CONTROL_ERROR
     if [ "$control_status" -eq 4 ]; then
       queue_busy_run
       return $?
@@ -315,6 +319,8 @@ run_agent() {
     if [ "$control_status" -ne 3 ]; then
       jamsession_session "$JAMSESSION_SESSION"
       session_size "$JAMSESSION_SESSION"
+      [ "$control_status" -eq 0 ] || \
+        control_status="$(jamsession_refusal_status "$control_status" /dev/null "$JAMSESSION_TEMP_DIR/control-error")"
       return "$control_status"
     fi
     printf 'delivery: control server unavailable; using guarded native CLI resume\n' >&2
@@ -419,7 +425,14 @@ run_agent() {
     cat "$temp_events" >&2
   fi
   grep -E '"type"[[:space:]]*:[[:space:]]*"(error|turn\.failed)"' "$temp_events" >"$JAMSESSION_TEMP_DIR/failures" || true
-  status="$(jamsession_refusal_status "$status" "$reply_file" "$temp_error" "$JAMSESSION_TEMP_DIR/failures")"
+  # A models-refresh 401 alone is an auxiliary request, not a terminal turn
+  # failure. On exit 0 it must never decide the run; a failed exit is itself
+  # terminal evidence, so its full stderr remains eligible.
+  if [ "$status" -eq 0 ]; then
+    status="$(JAMSESSION_REFUSAL_LIMIT_FILE="$temp_error" jamsession_refusal_status "$status" "$reply_file" "$JAMSESSION_TEMP_DIR/failures")"
+  else
+    status="$(jamsession_refusal_status "$status" "$reply_file" "$temp_error" "$JAMSESSION_TEMP_DIR/failures")"
+  fi
   [ -z "$session_id" ] || session_size "$session_id"
   exit "$status"
 }
@@ -509,6 +522,17 @@ case "${1:-help}" in
     "$python_bin" "$ADAPTER_DIR/_jamsession_codex_control.py" "$JAMSESSION_PROVIDER_BIN" list "$count"
     ;;
   usage|status) jamsession_unsupported "$1" ;;
+  auth-check)
+    mode="${3:-check}"
+    if [ -n "${JAMSESSION_CODEX_PROFILE:-}${JAMSESSION_CODEX_CONFIG[*]:-}${JAMSESSION_ACCOUNT_KIND:-}${JAMSESSION_ACCOUNT_BACKEND:-}" ] ||
+      [ -n "${CODEX_API_KEY:-}${OPENAI_API_KEY:-}${OPENAI_BASE_URL:-}${CODEX_ACCESS_TOKEN:-}" ]; then
+      case "$mode" in
+        usage|status) mode=quota-only ;;
+        *) printf '%s\n' '{"status":"unverified"}'; exit 0 ;;
+      esac
+    fi
+    exec "${JAMSESSION_PYTHON_BIN:-python3}" "$2" codex-probe "$JAMSESSION_PROVIDER_BIN" "$mode"
+    ;;
   doctor)
     jamsession_require_binary
     "$JAMSESSION_PROVIDER_BIN" --version

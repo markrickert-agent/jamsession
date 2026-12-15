@@ -11,14 +11,15 @@ unset JAMSESSION_HOME JAMSESSION_ADAPTER_DIR JAMSESSION_CONFIG JAMSESSION_SKILL_
   JAMSESSION_GROK_BIN JAMSESSION_COPILOT_BIN JAMSESSION_DEVIN_BIN JAMSESSION_MUSE_BIN \
   JAMSESSION_ANTIGRAVITY_BIN \
   JAMSESSION_CODEX_CONTROL_SOCKET JAMSESSION_PYTHON_BIN \
-  CLAUDE_CONFIG_DIR CODEX_HOME GROK_HOME \
+  CLAUDE_CONFIG_DIR CODEX_HOME GROK_HOME CODEX_API_KEY CODEX_ACCESS_TOKEN OPENAI_API_KEY OPENAI_BASE_URL \
+  JAMSESSION_CODEX_PROFILE JAMSESSION_CODEX_CONFIG JAMSESSION_STATUS_DIR JAMSESSION_NOW \
   JAMSESSION_CLAUDE_ACCOUNT JAMSESSION_CODEX_ACCOUNT JAMSESSION_CURSOR_ACCOUNT \
   JAMSESSION_GROK_ACCOUNT JAMSESSION_COPILOT_ACCOUNT JAMSESSION_DEVIN_ACCOUNT \
   JAMSESSION_MUSE_ACCOUNT JAMSESSION_ANTIGRAVITY_ACCOUNT \
   JAMSESSION_SECURITY_BIN JAMSESSION_SPEND \
   JAMSESSION_ACCOUNT_KIND JAMSESSION_ACCOUNT_NAME JAMSESSION_ACCOUNT_BACKEND \
   JAMSESSION_ACCOUNT_PROVIDER JAMSESSION_MODELS JAMSESSION_FAILOVER_STEP \
-  JAMSESSION_USAGE_CACHE JAMSESSION_STREAM JAMSESSION_STREAM_CLI \
+  JAMSESSION_USAGE_CACHE JAMSESSION_AUTH_STATE JAMSESSION_AUTH_HOLD JAMSESSION_STREAM JAMSESSION_STREAM_CLI \
   JAMSESSION_EVENTS JAMSESSION_EVENTS_PATH JAMSESSION_PROVIDER_CHILD
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -38,7 +39,9 @@ JAMSESSION_ACCOUNTS="$TEMP_ROOT/no-accounts.toml"
 JAMSESSION_SESSION_ACCOUNTS="$TEMP_ROOT/no-session-accounts.json"
 JAMSESSION_SPEND="$TEMP_ROOT/no-spend.json"
 JAMSESSION_USAGE_CACHE="$TEMP_ROOT/usage-cache.json"
-export JAMSESSION_ACCOUNTS JAMSESSION_SESSION_ACCOUNTS JAMSESSION_SPEND JAMSESSION_USAGE_CACHE
+JAMSESSION_AUTH_STATE="$TEMP_ROOT/auth-state.json"
+export JAMSESSION_ACCOUNTS JAMSESSION_SESSION_ACCOUNTS JAMSESSION_SPEND JAMSESSION_USAGE_CACHE \
+  JAMSESSION_AUTH_STATE
 # Launches must never start a real background usage refresh.
 export JAMSESSION_USAGE_REFRESH=0
 
@@ -54,11 +57,14 @@ check() {
   if "$@"; then pass "$label"; else fail "$label"; fi
 }
 
+fixture_id=0
 run_command() {
+  # A simulated refusal must never put a later fixture's account on hold.
+  fixture_id=$((fixture_id + 1))
   stdout_file="$TEMP_ROOT/stdout"
   stderr_file="$TEMP_ROOT/stderr"
   status=0
-  "$@" >"$stdout_file" 2>"$stderr_file" || status=$?
+  JAMSESSION_AUTH_STATE="$TEMP_ROOT/auth-state-$fixture_id.json" "$@" >"$stdout_file" 2>"$stderr_file" || status=$?
 }
 
 contains() { grep -Fq -- "$2" "$1"; }
@@ -2572,7 +2578,10 @@ run_command env FAKE_LOG="$LOG" JAMSESSION_CONFIG="$STREAM_EMPTY_CONF" FAKE_CLAU
   "$ROOT/jamsession" run --stream claude new default high read 'marker-only auth fail'
 check "Claude --stream classifies a marker-only synthetic login refusal as exit 75" test "$status" -eq 75
 check "Claude --stream keeps marker-only synthetic text off stdout" test ! -s "$stdout_file"
-check "Claude --stream reports the marker-only login diagnostic" contains "$stderr_file" "refusal: auth: Not logged in"
+check "Claude --stream reports the marker-only login diagnostic" \
+  contains "$stderr_file" "refusal: auth: claude:@default: unauthorized: Authentication required or rejected."
+check "Claude --stream keeps the provider's own login diagnostic separate" \
+  contains "$stderr_file" "jamsession_claude: provider unavailable: Not logged in"
 
 STREAM_SPEND="$TEMP_ROOT/stream-spend.json"
 rm -f "$STREAM_SPEND"

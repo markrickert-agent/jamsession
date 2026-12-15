@@ -4,6 +4,8 @@ set -u
 
 PROVIDERS="copilot codex claude cursor grok devin muse antigravity"
 TIMEOUT="${JAMSESSION_USAGE_TIMEOUT:-20}"
+STATUS_DIR="${JAMSESSION_STATUS_DIR:-}"
+unset JAMSESSION_STATUS_DIR
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 TEMP_DIR=""
 CLAUDE_USAGE_DIR="$HOME/.cache/jamsession/claude-usage"
@@ -193,25 +195,7 @@ provider_bin() {
 }
 
 codex_usage() {
-  local output output_file line limits rest key object primary secondary first=1 windows="" bin waited
-  if [ -n "${JAMSESSION_USAGE_FIXTURE_DIR:-}" ]; then
-    [ -f "$JAMSESSION_USAGE_FIXTURE_DIR/codex.json" ] || return 1
-    output="$(cat "$JAMSESSION_USAGE_FIXTURE_DIR/codex.json")"
-  else
-    bin="$(provider_bin JAMSESSION_CODEX_BIN codex)"
-    command -v "$bin" >/dev/null 2>&1 || return 1
-    output_file="$(mktemp "$TEMP_DIR/codex.XXXXXX")" || return 1
-    {
-      printf '%s\n' '{"method":"initialize","id":1,"params":{"clientInfo":{"name":"jamsession","title":"Jam Session","version":"1"},"capabilities":{"experimentalApi":true,"requestAttestation":false}}}'
-      printf '%s\n' '{"method":"account/rateLimits/read","id":2}'
-      for waited in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-        grep -q '"id":2' "$output_file" 2>/dev/null && break
-        sleep 0.1
-      done
-    } | "$bin" app-server --stdio >"$output_file" 2>/dev/null
-    output="$(cat "$output_file")"
-  fi
-  line="$(printf '%s\n' "$output" | grep '"id":2' | tail -1)"
+  local line="$1" limits rest key object primary secondary first=1 windows=""
   limits="$(matching_object "$line" '"rateLimitsByLimitId":')" || return 1
   rest="${limits#\{}"; rest="${rest%\}}"
   while [ -n "$rest" ]; do
@@ -406,17 +390,28 @@ text_windows() {
 }
 
 provider_usage() {
-  local provider="$1" text
+  local provider="$1" account="$2" text observation="" auth=""
   PROVIDER_WINDOWS=""
   PROVIDER_EXTRA=""
   PROVIDER_ERROR_CODE="usage_unavailable"
   PROVIDER_ERROR_MESSAGE="usage could not be read"
+  if [ -n "${JAMSESSION_USAGE_FIXTURE_DIR:-}" ]; then
+    if [ "$provider" = codex ]; then
+      observation="$(grep '"id":2' "$JAMSESSION_USAGE_FIXTURE_DIR/codex.json" | tail -1)"
+    fi
+  elif [ "$provider" = codex ] || [ -f "${JAMSESSION_AUTH_STATE:-$HOME/.cache/jamsession/auth-state.json}" ]; then
+    observation="$("${JAMSESSION_PYTHON_BIN:-python3}" "$(accounts_py)" auth-usage "$provider" "$account" "$STATUS_DIR")" || observation=""
+    auth="$(field_string "$observation" status || true)"
+    case "$auth" in
+      expired|invalid)
+        PROVIDER_ERROR_CODE="auth_$auth"
+        PROVIDER_ERROR_MESSAGE="auth $auth"
+        return 1 ;;
+    esac
+  fi
   case "$provider" in
     codex)
-      PROVIDER_WINDOWS="$(codex_usage)" || {
-        sleep 1
-        PROVIDER_WINDOWS="$(codex_usage)" || return 1
-      }
+      PROVIDER_WINDOWS="$(codex_usage "$observation")" || return 1
       ;;
     claude)
       # Print mode's /usage first (no screen to scrape); the screen-reader capture if that fails.
@@ -499,7 +494,7 @@ collect_provider() {
     identity="$(printf '{"agent":"%s"' "$provider")"
   fi
   fragment="$(spend_fragment "$provider" "$spend_account")"
-  if provider_usage "$provider"; then
+  if provider_usage "$provider" "$spend_account"; then
     windows="$(order_usage_windows "$PROVIDER_WINDOWS")"
     printf '%s' "$windows" >"$TEMP_DIR/$slot.windows"
     printf '%s%s%s,"status":"ok","windows":[%s],"error":null}' \
@@ -682,7 +677,10 @@ $requested_account
       done
     else
       failures=$((failures + 1))
-      printf "%-${width}s unavailable (%s)\n" "$label" "$(field_string "$row" message || true)" >>"$human_file"
+      case "$(field_string "$row" code || true)" in
+        auth_expired|auth_invalid) printf "%-${width}s %s\n" "$label" "$(field_string "$row" message)" >>"$human_file" ;;
+        *) printf "%-${width}s unavailable (%s)\n" "$label" "$(field_string "$row" message || true)" >>"$human_file" ;;
+      esac
     fi
     append_spend "$row" "$row_label"
     [ "$first" -eq 1 ] || rows="$rows,"

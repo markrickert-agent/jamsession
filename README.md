@@ -70,7 +70,7 @@ Installs to `~/.agents/jamsession/` and links `~/.local/bin/jamsession`. Never t
 ### Run an agent
 
 ```sh
-jamsession run [--events <path>] <provider> <new|session> <model> <effort> <read|edit> <prompt>
+jamsession run [--json] [--events <path>] <provider[:account]> <new|session> <model> <effort> <read|edit> <prompt>
 
 jamsession run codex new sol@latest high read "Review the current diff."
 jamsession run --events /tmp/run.events.jsonl claude new opus@latest high edit "Implement the requested change."
@@ -111,9 +111,54 @@ Delegated events carry `parentId` when the provider identifies the spawning call
 
 Routed and tier runs require a nonblank stdout answer. An empty successful turn exits 1 without retrying because it may already have changed files. Direct provider runs may instead use a reply artifact that the caller validates.
 
-A provider refusal (spend, usage or rate limit, quota, or auth failure) exits 75. `run --failover` then retries the same model through its other harnesses, Devin first, ([`models.toml`](models.toml)), then the rest of its tier, skipping pools that `jamsession usage` shows below 25% before trying them, including the one named in the command (`--min-usage 0` tries every pool). That percentage is the longest window: a 5-hour session window does not skip a pool that also has a weekly or monthly window. An account's `min_usage` replaces 25% for that account. When that provider has two or more accounts, those accounts are tried in the order listed in `accounts.toml` before the run moves to another harness. `--allow-lower` permits cheaper tiers and `--lowest-tier efficient` only down to that tier, never costlier ones; if all refuse it exits 75 with no answer. `--avoid=codex,claude` drops those model families on every harness, for a second opinion from a different family. `jamsession route <name>` and `run --route <name>` read a `routes.toml` named by `JAMSESSION_ROUTES`, where a route can name a tier and effort instead of a ladder. A routes file can also name `[archetype.<name>]` rung lists: a route sets `archetype` instead of `rungs` or `tier`, with an optional `effort` for every rung, and a panel can set `from_archetypes` to take each list's first available rung. A route can instead name a model group from [`groups.toml`](groups.toml) (`group = "daily"`, optional `prefer` to move one model first, or `size` for a panel of distinct models); `jamsession route group:<name>` prints one. A group's `balance = N` makes its first N rungs peers: a new run starts on the one with over 10% left whose window resets soonest, then the most left (cached usage), while `prefer`, panels and resumed sessions keep the group order; a resume stays on its own pool to its last percent. Four groups are tiers, best first (`tiers = ["premium", "daily", "efficient", "cheap"]`): `jamsession run daily new edit "<prompt>"` runs a tier in place of a provider, model and effort, starting on its rung that resets soonest with over 10% left. Each rung carries its effort, so Neon at xhigh is premium and at medium is daily; `--failover` puts a model in the tier holding it at that effort, or the cheapest one holding it.
+#### Refusals and failover
+
+A provider refusal exits 75. Auth diagnostics use `refusal: auth: <provider>:<account>: <code>: <message>` on stderr. The code is `token_expired`, `invalid_key` or `unauthorized`. Limit diagnostics keep the provider's wording after `refusal: limit:`.
+
+Put `--json` immediately after `run` to add one JSON object on stderr for a classified refusal. The reply stays on stdout. Limit objects use the same fields with `refusal` and `code` set to `limit`. An unclassified direct exit 75 has no JSON object.
+
+```json
+{"refusal":"auth","provider":"codex","account":"work","code":"token_expired","message":"Authentication token expired."}
+```
+
+Failover, tiers and saved routes skip accounts with confirmed auth failures for 600 seconds. Set `JAMSESSION_AUTH_HOLD` in seconds or use `0` to disable cross-run holds. A verified login clears the hold early. A direct `jamsession run codex:work …` still attempts that account. Naming a rung in an automatic route honors the hold. Only the configured `copilot:local` pool is exempt.
+
+After an auth refusal, the same run skips later models on that pool. A model-specific limit can still allow another model. Streamed output, a tool action or an accepted turn stops automatic auth replay and preserves the single-attempt refusal. Successful fallback emits no refusal JSON. An exhausted ladder exits 75 and reports each pool once in ladder order. Its JSON `candidates` array can be empty. Reasons are `auth`, `limit` and `other`, in that priority order. Only auth entries include a code.
+
+```json
+{"refusal":"routes_exhausted","candidates":[{"provider":"codex","account":"work","reason":"auth","code":"token_expired"},{"provider":"claude","account":"@default","reason":"limit"}]}
+```
+
+`run --failover` then retries the same model through its other harnesses, Devin first, ([`models.toml`](models.toml)), then the rest of its tier, skipping pools that `jamsession usage` shows below 25% before trying them, including the one named in the command (`--min-usage 0` bypasses only usage floors). That percentage is the longest window: a 5-hour session window does not skip a pool that also has a weekly or monthly window. An account's `min_usage` replaces 25% for that account. When that provider has two or more accounts, those accounts are tried in the order listed in `accounts.toml` before the run moves to another harness. `--allow-lower` permits cheaper tiers and `--lowest-tier efficient` only down to that tier, never costlier ones; if all refuse it exits 75 with no answer. `--avoid=codex,claude` drops those model families on every harness, for a second opinion from a different family. `jamsession route <name>` and `run --route <name>` read a `routes.toml` named by `JAMSESSION_ROUTES`, where a route can name a tier and effort instead of a ladder. A routes file can also name `[archetype.<name>]` rung lists: a route sets `archetype` instead of `rungs` or `tier`, with an optional `effort` for every rung, and a panel can set `from_archetypes` to take each list's first available rung. A route can instead name a model group from [`groups.toml`](groups.toml) (`group = "daily"`, optional `prefer` to move one model first, or `size` for a panel of distinct models); `jamsession route group:<name>` prints one. A group's `balance = N` makes its first N rungs peers: a new run starts on the one with over 10% left whose window resets soonest, then the most left (cached usage), while `prefer`, panels and resumed sessions keep the group order; a resume stays on its own pool to its last percent. Four groups are tiers, best first (`tiers = ["premium", "daily", "efficient", "cheap"]`): `jamsession run daily new edit "<prompt>"` runs a tier in place of a provider, model and effort, starting on its rung that resets soonest with over 10% left. Each rung carries its effort, so Neon at xhigh is premium and at medium is daily; `--failover` puts a model in the tier holding it at that effort, or the cheapest one holding it.
 
 ### Accounts
+
+#### Check login health
+
+```sh
+jamsession accounts check --json
+jamsession accounts check codex
+jamsession accounts check codex:work
+jamsession doctor codex:work
+jamsession status codex:work
+jamsession usage codex:work --json
+```
+
+`accounts check [provider[:account]] [--json]` lists installed providers in `jamsession providers` order and named accounts in file order. A provider selector includes all its accounts. Use a named selector to check one login. An unconfigured pool appears as `@default`. Text rows look like `codex:work  expired`. JSON is an array of objects with `provider`, `account`, `status` and an optional `code`.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Every account is `ready` or `skipped`. |
+| 1 | At least one account is `expired`, `invalid` or `unauthenticated`. This takes precedence over exit 2. |
+| 2 | At least one check is `unreachable` or `unverified`. Invalid selectors also exit 2 and produce no rows. |
+
+Only Codex supports live verification. Its native CLI reads account rate limits with a five-second deadline and sends no model prompt. Custom credential modes, launch profiles and other providers report `unverified`. The configured `copilot:local` pool reports `skipped`. A timeout or network failure is `unreachable`. A bare 403 cannot establish token expiry.
+
+After signing in again with the account's configured `CODEX_HOME`, run `jamsession accounts check codex:work` to bypass the 60-second cache and clear the routing hold on success. `doctor` can reuse cached results. `status` combines diagnostics and usage in one Codex request per account and can recheck a held account after 60 seconds. Both commands fail for confirmed expired, invalid or missing credentials. Other providers retain their native diagnostics.
+
+`usage` can report a held login without contacting it. Rows show `auth expired` or `auth invalid`. In schema version 1 these rows have status `unavailable`, empty `windows` and error code `auth_expired` or `auth_invalid`. Other quota failures stay separate from authentication. Usage exits 0 for complete results, 2 for partial results and 1 if no usage was available. Auth observations live in `~/.cache/jamsession/auth-state.json` by default. Set `JAMSESSION_AUTH_STATE` to override the path.
+
+#### Configure accounts
 
 One provider can have several logins. `jamsession accounts add claude personal` creates `~/.claude-personal`, writes `~/.agents/jamsession/accounts.toml`, and prints the one login command (`claude-personal`, then `/login` inside it). Codex (`CODEX_HOME`) and Grok (`GROK_HOME`) work the same way: `jamsession accounts add codex side` installs `codex-side` and prints `codex-side login`, and `jamsession accounts add grok cursor` prints `GROK_HOME=~/.grok-cursor grok login` (with `unify_ask = false` and the inbox hook wired). `--link` symlinks Claude `settings.json` and `skills`, or Codex/Grok `config.toml`, from the default account without replacing files that already exist. `jamsession accounts list` shows each account and its usage. `jamsession accounts wrappers` (re)installs `claude-<name>` and `codex-<name>` for every login account, using each account's own home.
 

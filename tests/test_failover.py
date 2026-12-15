@@ -1,8 +1,11 @@
 """Refusal classification per adapter, and tier failover through the public CLI, with fake providers."""
 
+import contextlib
 import importlib.util
+import io
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -105,20 +108,37 @@ class AdapterRefusalTests(unittest.TestCase):
         config.write_text("")
         cls.env = dict(os.environ, HOME=str(root), JAMSESSION_CONFIG=str(config), JAMSESSION_CWD=str(root),
                        JAMSESSION_DEVIN_AUTOMATION="0",
+                       JAMSESSION_AUTH_STATE=str(root / "auth-state.json"),
                        JAMSESSION_CODEX_CONTROL_SOCKET=str(root / "no-socket"))
         for provider in PROVIDERS:
             cls.env[f"JAMSESSION_{provider.upper()}_BIN"] = str(fake)
-        for name in ("JAMSESSION_HOME", "JAMSESSION_ADAPTER_DIR"):
+        for name in ("JAMSESSION_HOME", "JAMSESSION_ADAPTER_DIR", "JAMSESSION_ACCOUNT_NAME",
+                     "JAMSESSION_ACCOUNT_PROVIDER", "JAMSESSION_ACCOUNT_KEYS", "JAMSESSION_AUTH_UNSET"):
             cls.env.pop(name, None)
+        # A refusal here must never create a real hold outside this fixture,
+        # and one case's refusal must not hold a pool for the next case.
+        cls.env["JAMSESSION_AUTH_STATE"] = str(root / "auth-state.json")
+        cls.env["JAMSESSION_AUTH_HOLD"] = "0"
 
     @classmethod
     def tearDownClass(cls):
         cls.temp.cleanup()
 
-    def run_adapter(self, provider, status, **output):
+    def run_adapter(self, provider, status, extra=None, *args, **output):
         env = dict(self.env, FAKE_STATUS=str(status), **{"FAKE_STDOUT": "", "FAKE_STDERR": "", **output})
-        return subprocess.run([str(ROOT / "jamsession"), "run", provider, "new", "default", "default", "edit",
-                               "test only"], env=env, capture_output=True, text=True, timeout=30)
+        env.update(extra or {})
+        return subprocess.run([str(ROOT / "jamsession"), "run", *args, provider, "new", "default", "default",
+                               "edit", "test only"], env=env, capture_output=True, text=True, timeout=30)
+
+    def accounts(self, *names):
+        path = Path(tempfile.mkdtemp(prefix="jamsession-refusal-accounts-", dir=self.temp.name)) / "accounts.toml"
+        path.write_text("".join(f'[claude.{name}]\n' for name in names))
+        return {"JAMSESSION_ACCOUNTS": str(path)}
+
+    def refusal_json(self, stderr):
+        lines = [line for line in stderr.splitlines() if line.startswith('{"refusal":')]
+        self.assertEqual(len(lines), 1, stderr)
+        return json.loads(lines[0])
 
     def test_each_adapter_reports_a_provider_refusal_as_exit_75(self):
         for provider in PROVIDERS:
@@ -155,6 +175,237 @@ class AdapterRefusalTests(unittest.TestCase):
         reply = self.run_adapter("claude", 1, FAKE_STDOUT="Not logged in · Please run /login\n")
         self.assertEqual(reply.returncode, REFUSAL)
         self.assertIn("refusal: auth: ", reply.stderr)
+
+    def test_codex_auth_precedes_limit_in_stderr_and_failure_events(self):
+        refresh = ("ERROR codex_models_manager::manager: failed to refresh available models: "
+                   "unexpected status 401 Unauthorized: Your authentication token has expired. "
+                   "auth error: 401, auth error code: token_expired\n")
+        limit = "ERROR: You've hit your usage limit. Try again at 3pm.\n"
+        cases = {
+            "stderr": {"FAKE_STDERR": refresh + limit},
+            "failure event": {"FAKE_STDOUT": codex_error(
+                "401 Unauthorized: authentication token has expired (token_expired). "
+                "You've hit your usage limit; rate limit exceeded.")},
+        }
+        for label, output in cases.items():
+            with self.subTest(evidence=label):
+                reply = self.run_adapter("codex", 1, **output)
+                self.assertEqual(reply.returncode, REFUSAL, reply.stderr)
+                self.assertEqual(len(re.findall(r"(?m)^refusal: auth: ", reply.stderr)), 1, reply.stderr)
+                self.assertNotIn("refusal: limit:", reply.stderr)
+
+    def test_each_adapter_classifies_auth_at_its_error_boundary(self):
+        quota = "429 Too Many Requests: rate limit exceeded; resource_exhausted quota"
+        auth = {
+            "claude": {"FAKE_STDOUT": "Not logged in · Please run /login\n", "FAKE_STDERR": quota + "\n"},
+            "codex": {"FAKE_STDOUT": codex_error("401 Unauthorized: token_expired. " + quota)},
+            "cursor": {"FAKE_STDERR": "Error: 401 Unauthorized: authentication token has expired. " + quota + "\n"},
+            "grok": {"FAKE_STDERR": "error: authentication_error: invalid_api_key (401 Unauthorized). " + quota + "\n"},
+            "copilot": {"FAKE_STDERR": "Error: 401 Unauthorized: Your authentication token has expired. " + quota + "\n"},
+            "devin": {"FAKE_STDERR": "error: unauthorized 401 token_expired. " + quota + "\n"},
+            "muse": {"FAKE_STDOUT": muse_error("401 Unauthorized: invalid_api_key. " + quota)},
+            "antigravity": {"FAKE_STDOUT": antigravity_error(
+                "UNAUTHENTICATED: 401 Unauthorized: token expired. RESOURCE_EXHAUSTED: quota exceeded")},
+        }
+        self.assertEqual(set(auth), set(PROVIDERS))
+        for provider in PROVIDERS:
+            with self.subTest(provider=provider):
+                reply = self.run_adapter(provider, 1, **auth[provider])
+                self.assertEqual(reply.returncode, REFUSAL, reply.stderr)
+                self.assertEqual(len(re.findall(r"(?m)^refusal: auth: ", reply.stderr)), 1, reply.stderr)
+                self.assertNotIn("refusal: limit:", reply.stderr)
+
+    def test_codex_exit_zero_distinguishes_terminal_auth_from_refresh_log(self):
+        refresh = ("ERROR codex_models_manager::manager: failed to refresh available models: "
+                   "unexpected status 401 Unauthorized: Your authentication token has expired. "
+                   "auth error code: token_expired\n")
+        answer = json.dumps({"type": "item.completed", "item": {
+            "id": "m1", "type": "agent_message", "text": "All done."}}) + "\n"
+        for event in ("turn.failed", "error"):
+            with self.subTest(event=event):
+                state = Path(self.temp.name) / f"{event}.json"
+                terminal = self.run_adapter("codex", 0, {"JAMSESSION_AUTH_STATE": str(state),
+                                                        "JAMSESSION_AUTH_HOLD": "600"}, "--json",
+                                            FAKE_STDOUT=json.dumps({"type": event, "message": "token_expired"}) + "\n")
+                self.assertEqual(terminal.returncode, REFUSAL, terminal.stderr)
+                self.assertEqual(self.refusal_json(terminal.stderr)["code"], "token_expired")
+                pool = next(iter(json.loads(state.read_text())["pools"].values()))
+                self.assertGreater(pool["hold_until"], pool["observed_at"])
+        auxiliary_only = self.run_adapter("codex", 0, FAKE_STDERR=refresh)
+        self.assertEqual(auxiliary_only.returncode, 0, auxiliary_only.stderr)
+        self.assertNotIn("refusal:", auxiliary_only.stderr)
+        with_answer = self.run_adapter("codex", 0, extra={"JAMSESSION_STREAM": "1"},
+                                       FAKE_STDOUT=answer, FAKE_STDERR=refresh)
+        self.assertEqual(with_answer.returncode, 0, with_answer.stderr)
+        self.assertNotIn("refusal:", with_answer.stderr)
+        self.assertIn("All done.", with_answer.stdout)
+
+    def test_codex_empty_exit_zero_keeps_stderr_limit(self):
+        reply = self.run_adapter("codex", 0, None, "--json",
+                                 FAKE_STDERR="Error: HTTP 429 Too Many Requests\n")
+        self.assertEqual(reply.returncode, REFUSAL, reply.stderr)
+        self.assertIn("refusal: limit: Error: HTTP 429 Too Many Requests", reply.stderr.splitlines())
+        self.assertEqual(self.refusal_json(reply.stderr)["code"], "limit")
+
+    def test_login_request_and_forbidden_do_not_imply_expiry(self):
+        for output in ({"FAKE_STDOUT": "Please login\n"}, {"FAKE_STDERR": "Error: Please login\n"}):
+            reply = self.run_adapter("claude", 1, None, "--json", **output)
+            self.assertEqual(reply.returncode, REFUSAL, reply.stderr)
+            self.assertEqual(self.refusal_json(reply.stderr)["code"], "unauthorized")
+        for output in ({"FAKE_STDERR": "Error: HTTP 403 Forbidden\n"},
+                       {"FAKE_STDOUT": codex_error("HTTP 403 Forbidden")}):
+            reply = self.run_adapter("codex", 1, None, "--json", **output)
+            self.assertEqual(reply.returncode, 1, reply.stderr)
+            self.assertNotIn("refusal", reply.stderr)
+
+    def test_buffered_devin_auth_preserves_partial_reply_without_fallback(self):
+        root = Path(self.temp.name)
+        routes = root / "partial.toml"
+        routes.write_text('[route.partial]\nrungs = [{provider="devin", model="default"}, '
+                          '{provider="claude", model="default"}]\n')
+        fallback = root / "fallback"
+        fallback.write_text('#!/bin/sh\ntouch "$0.called"\necho replay\n')
+        fallback.chmod(0o755)
+        env = dict(self.env, JAMSESSION_ROUTES=str(routes), JAMSESSION_CLAUDE_BIN=str(fallback),
+                   FAKE_STATUS="1", FAKE_STDOUT="partial answer\n", FAKE_STDERR="Error: 401 Unauthorized\n")
+        reply = subprocess.run([str(ROOT / "jamsession"), "run", "--json", "--min-usage", "0",
+                                "--route", "partial", "new", "edit", "go"],
+                               env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(reply.returncode, REFUSAL, reply.stderr)
+        self.assertEqual(reply.stdout, "partial answer\n")
+        self.assertEqual(self.refusal_json(reply.stderr)["refusal"], "auth")
+        self.assertFalse((root / "fallback.called").exists())
+
+    def test_resumed_failover_with_every_candidate_avoided_is_exhausted(self):
+        sessions = Path(self.temp.name) / "sessions.json"
+        sessions.write_text(json.dumps({"claude": {"recorded": "work"}}))
+        env = dict(self.env, **self.accounts("personal", "work"), JAMSESSION_SESSION_ACCOUNTS=str(sessions),
+                   JAMSESSION_MODELS=str(ROOT / "models.toml"))
+        reply = subprocess.run([str(ROOT / "jamsession"), "run", "--json", "--failover", "--avoid=claude",
+                                "claude", "recorded", "unlisted", "default", "edit", "go"],
+                               env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(reply.returncode, REFUSAL, reply.stderr)
+        self.assertEqual(reply.stdout, "")
+        self.assertEqual(self.refusal_json(reply.stderr), {"refusal": "routes_exhausted", "candidates": []})
+
+    def test_buffered_codex_tool_action_stops_auth_replay(self):
+        routes = Path(self.temp.name) / "routes.toml"
+        routes.write_text('[route.tools]\nrungs = [{provider="codex", model="default"}, '
+                          '{provider="claude", model="default"}]\n')
+        action = json.dumps({"type": "item.started", "item": {"type": "command_execution", "id": "cmd"}})
+        env = dict(self.env, JAMSESSION_ROUTES=str(routes), FAKE_STATUS="1",
+                   FAKE_STDOUT=action + "\n" + codex_error("Error: 401 Unauthorized"))
+        reply = subprocess.run([str(ROOT / "jamsession"), "run", "--json", "--min-usage", "0",
+                                "--route", "tools", "new", "edit", "go"],
+                               env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(reply.returncode, REFUSAL, reply.stderr)
+        self.assertEqual(reply.stdout, "")
+        self.assertNotIn("failover: trying", reply.stderr)
+        self.assertEqual(self.refusal_json(reply.stderr)["refusal"], "auth")
+
+    def test_successful_answer_discussing_auth_is_preserved(self):
+        answer = "Fixed the 401 handler.\nThe login page now validates tokens.\nTests pass.\n"
+        reply = self.run_adapter("grok", 0, FAKE_STDOUT=answer)
+        self.assertEqual(reply.returncode, 0, reply.stderr)
+        self.assertEqual(reply.stdout, answer)
+        self.assertNotIn("refusal:", reply.stderr)
+
+    def test_mixed_auth_and_quota_does_not_write_quota_markers(self):
+        grok_mark = Path(self.temp.name) / "grok-no-credit"
+        reply = self.run_adapter("grok", 1, extra={"JAMSESSION_GROK_NO_CREDIT_MARK": str(grok_mark)},
+                                 FAKE_STDERR="error: 401 Unauthorized: token_expired; balance exhausted\n")
+        self.assertEqual(reply.returncode, REFUSAL, reply.stderr)
+        self.assertIn("refusal: auth: ", reply.stderr)
+        self.assertFalse(grok_mark.exists())
+        devin_marks = Path(self.temp.name) / "devin-marks"
+        reply = self.run_adapter("devin", 1, extra={"JAMSESSION_DEVIN_EXHAUSTED_DIR": str(devin_marks),
+                                                    "JAMSESSION_DEVIN_EXHAUSTED_HOLD": "3600"},
+                                 FAKE_STDERR="error: 401 Unauthorized: token_expired; resource_exhausted: quota\n")
+        self.assertEqual(reply.returncode, REFUSAL, reply.stderr)
+        self.assertIn("refusal: auth: ", reply.stderr)
+        self.assertFalse(devin_marks.exists() and any(devin_marks.iterdir()))
+
+    def test_auth_refusal_text_and_json_use_resolved_account(self):
+        secret = "sk-live-do-not-print-1234"
+        cases = {
+            "@default": ({}, "claude:@default", "@default"),
+            "named": (self.accounts("api", "work"), "claude:work", "work"),
+        }
+        for label, (extra, identity, account) in cases.items():
+            with self.subTest(pool=label):
+                provider = "claude:work" if label == "named" else "claude"
+                reply = self.run_adapter(provider, 1, extra, "--json",
+                                         FAKE_STDOUT=f"Your authentication token has expired. Please run /login ({secret})\n")
+                self.assertEqual(reply.returncode, REFUSAL, reply.stderr)
+                human = [line for line in reply.stderr.splitlines() if line.startswith("refusal: auth:")]
+                self.assertEqual(human, [f"refusal: auth: {identity}: token_expired: Authentication token expired."])
+                self.assertEqual(self.refusal_json(reply.stderr),
+                                 {"refusal": "auth", "provider": "claude", "account": account,
+                                  "code": "token_expired", "message": "Authentication token expired."})
+                self.assertNotIn(secret, reply.stderr)
+                self.assertEqual(reply.stdout.count("expired"), 1)
+                events = Path(self.temp.name) / "refusal.jsonl"
+                logged = self.run_adapter(provider, 1, extra, "--json", "--events", str(events),
+                                          FAKE_STDERR=f"Error: token_expired ({secret})\n")
+                self.assertEqual(logged.returncode, REFUSAL, logged.stderr)
+                self.assertNotIn(secret, json.dumps(self.refusal_json(logged.stderr)))
+                errors = [json.loads(line) for line in events.read_text().splitlines()]
+                self.assertEqual([item["text"] for item in errors if item["type"] == "error"],
+                                 ["refusal: auth: Authentication token expired."])
+
+    def test_limit_json_preserves_legacy_refusal_line(self):
+        reply = self.run_adapter("claude", 1, None, "--json", FAKE_STDERR="You've hit your usage limit\n")
+        self.assertEqual(reply.returncode, REFUSAL, reply.stderr)
+        self.assertIn("refusal: limit: You've hit your usage limit", reply.stderr)
+        self.assertEqual(self.refusal_json(reply.stderr),
+                         {"refusal": "limit", "provider": "claude", "account": "@default",
+                          "code": "limit", "message": "Provider limit reached."})
+        grok_mark = Path(self.temp.name) / "grok-limit-mark"
+        reply = self.run_adapter("grok", 1, {"JAMSESSION_GROK_NO_CREDIT_MARK": str(grok_mark)}, "--json",
+                                 FAKE_STDERR="error: status 402 balance exhausted\n")
+        self.assertEqual(reply.returncode, REFUSAL, reply.stderr)
+        self.assertIn("refusal: limit: Grok usage balance exhausted", reply.stderr)
+        self.assertEqual(self.refusal_json(reply.stderr)["code"], "limit")
+        remembered = self.run_adapter("grok", 0, {"JAMSESSION_GROK_NO_CREDIT_MARK": str(grok_mark),
+                                                  "JAMSESSION_GROK_NO_CREDIT_HOLD": "3600"}, "--json")
+        self.assertEqual(remembered.returncode, REFUSAL, remembered.stderr)
+        self.assertIn("refusal: limit: Grok usage balance exhausted (remembered; retried after an hour)",
+                      remembered.stderr.splitlines())
+        self.assertEqual(self.refusal_json(remembered.stderr), self.refusal_json(reply.stderr))
+        devin_marks = Path(self.temp.name) / "devin-limit-marks"
+        reply = self.run_adapter("devin", 1, {"JAMSESSION_DEVIN_EXHAUSTED_DIR": str(devin_marks)}, "--json",
+                                 FAKE_STDERR="error: resource_exhausted: weekly quota\n")
+        self.assertEqual(reply.returncode, REFUSAL, reply.stderr)
+        self.assertIn("refusal: limit: error: resource_exhausted: weekly quota", reply.stderr)
+        self.assertEqual(self.refusal_json(reply.stderr)["code"], "limit")
+        reply = self.run_adapter("devin", 1, {"JAMSESSION_DEVIN_EXHAUSTED_DIR": str(devin_marks),
+                                              "JAMSESSION_DEVIN_EXHAUSTED_HOLD": "3600"}, "--json")
+        self.assertEqual(reply.returncode, REFUSAL, reply.stderr)
+        self.assertIn("quota exhausted (remembered", reply.stderr)
+        self.assertEqual(self.refusal_json(reply.stderr)["code"], "limit")
+
+    def test_run_json_preserves_stdout_and_routes_only_on_routing_flags(self):
+        reply = self.run_adapter("claude", 0, None, "--json", FAKE_STDOUT="an answer\n")
+        self.assertEqual(reply.returncode, 0, reply.stderr)
+        self.assertEqual(reply.stdout, "an answer\n")
+        self.assertNotIn('"refusal"', reply.stderr)
+        reply = self.run_adapter("claude", 0, None, "--json", "--stream", FAKE_STDOUT="streamed answer\n")
+        self.assertEqual(reply.returncode, 0, reply.stderr)
+        self.assertIn("streamed answer", reply.stdout)
+        self.assertNotIn('"refusal"', reply.stderr)
+        worksheet = Path(self.temp.name) / "worksheet.md"
+        worksheet.write_text("# Worksheet\n")
+        reply = self.run_adapter("claude", 0, None, "--json", "--worksheet", str(worksheet),
+                                 FAKE_STDOUT="logged answer\n")
+        self.assertEqual(reply.returncode, 0, reply.stderr)
+        self.assertEqual(reply.stdout, "logged answer\n")
+        self.assertNotIn('"refusal"', reply.stderr)
+        # A routing flag still routes, and the JSON flag never reaches the child.
+        reply = self.run_adapter("claude", 0, None, "--json", "--failover", FAKE_STDOUT="routed answer\n")
+        self.assertEqual(reply.returncode, 0, reply.stderr)
+        self.assertEqual(reply.stdout, "routed answer\n")
+        self.assertNotIn('"refusal"', reply.stderr)
+        self.assertIn("ran: provider=claude", reply.stderr)
 
     def test_a_limit_notice_answered_as_success_is_still_a_refusal(self):
         reply = self.run_adapter("claude", 0, FAKE_STDOUT="You've hit your spend limit · resets 3pm\n")
@@ -317,6 +568,14 @@ if gate and isinstance(reply, list):
 else:
     sys.stdout.write(reply if isinstance(reply, str) else "".join(reply))
     sys.stdout.flush()
+if status == 75 and len(plan) > 3:
+    kind, code = plan[3].split(":", 1)
+    record_path = os.environ.get("JAMSESSION_REFUSAL_RESULT")
+    if record_path:
+        named = provider.partition(":")[2] or "@default"
+        message = {"token_expired": "Authentication token expired.", "limit": "Provider limit reached."}[code]
+        with open(record_path, "a") as record:
+            record.write(f"{kind} {provider.partition(':')[0]} {named} {code} {message}\n")
 event_path = os.environ.get("JAMSESSION_EVENTS_PATH")
 if event_path:
     text = reply if isinstance(reply, str) else "".join(reply)
@@ -346,9 +605,13 @@ class FailoverRunTests(unittest.TestCase):
         root = Path(self.temp.name)
         self.adapters = root / "adapters"
         self.adapters.mkdir()
+        self.models_log = root / "model-listings"
         for harness, listing in LISTINGS.items():
             adapter = self.adapters / f"jamsession_{harness}"
-            adapter.write_text(f"#!/bin/sh\n[ \"$1\" = models ] && printf '%s\\n' '{listing}'\n")
+            adapter.write_text(
+                "#!/bin/sh\n"
+                f'[ "$1" = models ] && printf \'%s\\n\' "{harness}" >>"{self.models_log}"\n'
+                f'[ "$1" = models ] && printf \'%s\\n\' \'{listing}\'\n')
             adapter.chmod(0o755)
         self.cli = root / "jamsession"
         self.cli.write_text(FAKE_CLI)
@@ -356,6 +619,8 @@ class FailoverRunTests(unittest.TestCase):
         self.calls = root / "calls"
         self.usage = root / "usage.json"
         self.usage.write_text(json.dumps({"providers": []}))
+        self.auth_state = root / "auth-state.json"
+        self.accounts_file = root / "accounts.toml"
         self.routes = root / "routes.toml"
 
     def tearDown(self):
@@ -373,6 +638,8 @@ class FailoverRunTests(unittest.TestCase):
                    JAMSESSION_SESSION_ACCOUNTS=str(root / "no-sessions.json"),
                    JAMSESSION_SPEND=str(root / "no-spend.json"),
                    JAMSESSION_USAGE_CACHE=str(root / "no-usage-cache.json"),
+                   JAMSESSION_AUTH_STATE=str(self.auth_state),
+                   JAMSESSION_AUTH_HOLD="0",
                    JAMSESSION_ROUTE_SESSIONS=str(root / "route-sessions"))
         env.pop("JAMSESSION_STREAM", None)
         if extra_env:
@@ -1056,6 +1323,185 @@ class FailoverRunTests(unittest.TestCase):
                 os.environ.pop("JAMSESSION_ACCOUNTS", None)
             else:
                 os.environ["JAMSESSION_ACCOUNTS"] = old_acc
+
+    def hold_env(self, **extra):
+        return {"JAMSESSION_AUTH_HOLD": "600", "JAMSESSION_ACCOUNTS": str(self.accounts_file), **extra}
+
+    def record_hold(self, provider="claude", account="personal", code="token_expired"):
+        with mock.patch.dict(os.environ, {"JAMSESSION_AUTH_STATE": str(self.auth_state),
+                                          "JAMSESSION_ACCOUNTS": str(self.accounts_file),
+                                          "JAMSESSION_AUTH_HOLD": "600"}):
+            entry = failover.accounts.record_auth_refusal(provider, account, code, time.time())
+        self.assertIsNotNone(entry)
+
+    def listings(self):
+        return self.models_log.read_text().splitlines() if self.models_log.exists() else []
+
+    def test_auth_hold_skips_same_pool_in_failover_tier_and_route(self):
+        self.accounts_file.write_text("[claude.personal]\n[claude.work]\n")
+        self.record_hold()
+        hold = self.hold_env()
+        named, calls = self.run_helper({}, "run", "--failover", "--min-usage", "0", "claude:personal",
+                                       "new", "unlisted", "medium", "edit", "go", extra_env=hold)
+        self.assertEqual(named.returncode, REFUSAL, named.stderr)
+        self.assertIn("failover: route result: claude:personal auth (token_expired)", named.stderr)
+        self.assertEqual(calls, [])
+        self.assertEqual(self.listings(), [])
+
+        reply, calls = self.run_helper({"claude:work": [0, "answer"]},
+                                       "run", "--failover", "claude", "new", "claude-opus-5-5", "medium", "edit", "go",
+                                       extra_env=hold)
+        self.assertEqual(reply.returncode, 0, reply.stderr)
+        self.assertEqual(reply.stdout, "answer")
+        self.assertEqual([call[1] for call in calls], ["claude:work"])
+        self.assertIn("skipping claude:personal claude-opus-5-5 medium (authentication hold)", reply.stderr)
+
+        # A tier route honors the hold on its first rung and uses the next one.
+        self.models_log.unlink(missing_ok=True)
+        self.calls.unlink(missing_ok=True)
+        self.record_hold("antigravity", "")
+        reply, calls = self.run_helper({"claude:work": [0, "tier answer"]},
+                                       "run", "daily", "new", "edit", "go", extra_env=hold)
+        self.assertEqual(reply.returncode, 0, reply.stderr)
+        self.assertEqual(reply.stdout, "tier answer")
+        self.assertEqual([call[1] for call in calls], ["claude:work"])
+        self.assertNotIn("antigravity", self.listings())
+        self.assertIn("skipping antigravity neon@latest medium (authentication hold)", reply.stderr)
+
+        # A saved route honors it too, without looking up a model for the held pool.
+        self.models_log.unlink(missing_ok=True)
+        self.calls.unlink(missing_ok=True)
+        self.routes.write_text('[route.lead]\nrungs = [\n'
+                               '  { provider = "claude:personal", model = "opus@latest", effort = "high" },\n'
+                               '  { provider = "claude:work", model = "claude-opus-5-5", effort = "high" },\n'
+                               ']\n')
+        reply, calls = self.run_helper({"claude:work": [0, "route answer"]},
+                                       "run", "--route", "lead", "new", "edit", "go", extra_env=hold)
+        self.assertEqual(reply.returncode, 0, reply.stderr)
+        self.assertEqual(reply.stdout, "route answer")
+        self.assertEqual([call[1] for call in calls], ["claude:work"])
+        self.assertEqual(self.listings(), [])
+
+        self.routes.write_text('[route.panel]\ngroup = "daily"\nsize = 2\n')
+        panel, _ = self.run_helper({}, "route", "panel", extra_env=hold)
+        self.assertEqual(panel.returncode, 0, panel.stderr)
+        self.assertEqual([line.split()[0] for line in panel.stdout.splitlines()[1:]], ["claude:work", "codex"])
+
+    def test_auth_refusal_deduplicates_models_without_persistent_state(self):
+        self.accounts_file.write_text("[claude.personal]\n")
+        self.routes.write_text('[route.lead]\nrungs = [\n'
+                               '  { provider = "claude:personal", model = "opus@latest", effort = "high" },\n'
+                               '  { provider = "claude:personal", model = "sonnet@latest", effort = "high" },\n'
+                               '  { provider = "codex", model = "gpt-6.2-sol", effort = "medium" },\n'
+                               ']\n')
+        auth = [REFUSAL, "", "", "auth:token_expired"]
+        # An unwritable state path still suppresses the next model on that pool.
+        blocker = Path(self.temp.name) / "blocked-state"
+        blocker.mkdir()
+        reply, calls = self.run_helper({"claude:personal": auth, "codex": [0, "fallback"]},
+                                       "run", "--route", "lead", "new", "edit", "go",
+                                       extra_env=self.hold_env(JAMSESSION_AUTH_STATE=str(blocker)))
+        self.assertEqual(reply.returncode, 0, reply.stderr)
+        self.assertEqual([call[1] for call in calls], ["claude:personal", "codex"])
+
+        # A limit refusal still allows another model on the same pool.
+        self.calls.unlink(missing_ok=True)
+        reply, calls = self.run_helper({"claude:personal": [REFUSAL, "", "", "limit:limit"],
+                                        "codex": [0, "fallback"]},
+                                       "run", "--route", "lead", "new", "edit", "go",
+                                       extra_env=self.hold_env())
+        self.assertEqual(reply.returncode, 0, reply.stderr)
+        self.assertEqual([call[1] for call in calls], ["claude:personal", "claude:personal", "codex"])
+
+    def test_all_routes_refused_reports_auth_limit_and_other(self):
+        self.accounts_file.write_text("[claude.personal]\n[claude.work]\n")
+        self.routes.write_text('[route.lead]\nrungs = [\n'
+                               '  { provider = "claude:work", model = "opus@latest", effort = "high" },\n'
+                               '  { provider = "claude:personal", model = "opus@latest", effort = "high" },\n'
+                               '  { provider = "codex", model = "gpt-6.2-sol", effort = "medium" },\n'
+                               ']\n')
+        plan = {"claude:work": [REFUSAL, "", "", "auth:token_expired"],
+                "claude:personal": [REFUSAL, "", "", "limit:limit"],
+                "codex": [REFUSAL, ""]}
+        reply, _ = self.run_helper(plan, "run", "--json", "--route", "lead", "new", "edit", "go",
+                                   extra_env=self.hold_env())
+        self.assertEqual(reply.returncode, REFUSAL)
+        self.assertEqual(reply.stdout, "")
+        lines = reply.stderr.splitlines()
+        self.assertEqual(lines[-1], "failover: all routes refused or were skipped; there is no answer")
+        self.assertEqual([line for line in lines if line.startswith("failover: route result:")], [
+            "failover: route result: claude:work auth (token_expired)",
+            "failover: route result: claude:personal limit",
+            "failover: route result: codex:@default other"])
+        exhausted = [json.loads(line) for line in lines if line.startswith('{"refusal":')]
+        self.assertEqual(len(exhausted), 1, reply.stderr)
+        self.assertEqual(exhausted[0], {"refusal": "routes_exhausted", "candidates": [
+            {"provider": "claude", "account": "work", "reason": "auth", "code": "token_expired"},
+            {"provider": "claude", "account": "personal", "reason": "limit"},
+            {"provider": "codex", "account": "@default", "reason": "other"}]})
+
+        # A success through fallback emits no refusal record at all.
+        reply, _ = self.run_helper({**plan, "codex": [0, "answered"]},
+                                   "run", "--json", "--route", "lead", "new", "edit", "go",
+                                   extra_env=self.hold_env())
+        self.assertEqual(reply.returncode, 0, reply.stderr)
+        self.assertEqual(reply.stdout, "answered")
+        self.assertNotIn('"refusal"', reply.stderr)
+        self.assertNotIn("route result:", reply.stderr)
+
+        # An empty ladder is still a refusal with an empty candidate list.
+        error = io.StringIO()
+        with mock.patch.dict(os.environ, {"JAMSESSION_AUTH_STATE": str(self.auth_state)}), \
+                contextlib.redirect_stderr(error):
+            status = failover.run([], "new", "edit", b"go", cli=str(self.cli), worksheet="",
+                                  min_usage=25.0, json_output=True)
+        self.assertEqual(status, REFUSAL)
+        self.assertIn({"refusal": "routes_exhausted", "candidates": []},
+                      [json.loads(line) for line in error.getvalue().splitlines()
+                       if line.startswith('{"refusal":')])
+
+    def test_auth_after_possible_execution_does_not_replay(self):
+        diagnostic = "refusal: auth: claude:@default: token_expired: Authentication token expired.\n"
+        self.routes.write_text('[route.solo]\nrungs = [\n'
+                               '  { provider = "claude", model = "opus@latest", effort = "high" },\n'
+                               '  { provider = "codex", model = "gpt-6.2-sol", effort = "medium" },\n'
+                               ']\n')
+        reply, calls = self.run_helper({"claude": [REFUSAL, "partial\n", diagnostic, "auth:token_expired"]},
+                                       "run", "--json", "--stream", "--route", "solo", "new", "edit", "go")
+        self.assertEqual(reply.returncode, REFUSAL, reply.stderr)
+        self.assertEqual(reply.stdout, "partial\n")
+        self.assertEqual(len(calls), 1)
+        self.assertIn("refused after possible execution", reply.stderr)
+        single = [json.loads(line) for line in reply.stderr.splitlines() if line.startswith('{"refusal":')]
+        self.assertEqual(len(single), 1, reply.stderr)
+        self.assertEqual(single[0], {"refusal": "auth", "provider": "claude", "account": "@default",
+                                     "code": "token_expired", "message": "Authentication token expired."})
+
+        # An accepted turn also means work may have started, even with no stdout.
+        self.calls.unlink(missing_ok=True)
+        reply, calls = self.run_helper({"claude": [REFUSAL, "", "session: accepted-1\nturn: t1\n" + diagnostic,
+                                                   "auth:token_expired"]},
+                                       "run", "--route", "solo", "new", "edit", "go")
+        self.assertEqual(reply.returncode, REFUSAL, reply.stderr)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("refused after possible execution", reply.stderr)
+
+    def test_resumed_failover_uses_the_recorded_auth_pool(self):
+        self.accounts_file.write_text("[claude.personal]\n[claude.work]\n")
+        self.record_hold()
+        self.routes.write_text('[route.lead]\nrungs = [\n'
+                               '  { provider = "claude:work", model = "opus@latest", effort = "high" },\n'
+                               '  { provider = "claude:personal", model = "opus@latest", effort = "high" },\n'
+                               ']\n')
+        with mock.patch.dict(os.environ, {"JAMSESSION_ROUTE_SESSIONS": str(Path(self.temp.name) / "route-sessions")}):
+            failover.remember_route_session("held-sess", failover.Candidate("claude", "opus@latest", "high", account="personal"))
+        reply, calls = self.run_helper({"claude:work": [0, "moved"]},
+                                       "run", "--route", "lead", "held-sess", "edit", "go",
+                                       extra_env=self.hold_env())
+        self.assertEqual(reply.returncode, 0, reply.stderr)
+        self.assertEqual(reply.stdout, "moved")
+        self.assertEqual(calls[0][1:3], ["claude:work", "new"])
+        self.assertIn("skipping claude:personal", reply.stderr)
 
     def test_events_stay_in_one_file_across_a_refusal_and_the_next_attempt(self):
         events = Path(self.temp.name) / "run.events.jsonl"

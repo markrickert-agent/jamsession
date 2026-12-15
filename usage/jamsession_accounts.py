@@ -20,7 +20,9 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -130,6 +132,13 @@ def usage_cache_path() -> Path:
     if override:
         return Path(override)
     return Path.home() / ".cache" / "jamsession" / "usage.json"
+
+
+def auth_state_path() -> Path:
+    override = os.environ.get("JAMSESSION_AUTH_STATE")
+    if override:
+        return Path(override)
+    return Path.home() / ".cache" / "jamsession" / "auth-state.json"
 
 
 def env_var(provider: str) -> str:
@@ -647,6 +656,396 @@ def cached_weekly_remaining(provider: str, account: str) -> float | None:
 USAGE_TTL_SECONDS = 1800
 GROK_USAGE_TTL_SECONDS = 3600
 REFRESH_LOCK_SECONDS = 300
+
+AUTH_HOLD_SECONDS = 600
+AUTH_PROBE_FRESH_SECONDS = 60
+# Only the built-in local pool is exempt; a named Copilot login is still checked.
+AUTH_EXEMPT_POOLS = {("copilot", "local")}
+AUTH_STATUSES = frozenset(("ready", "expired", "invalid", "unauthenticated", "unreachable", "unverified"))
+AUTH_CODES = frozenset(("token_expired", "invalid_key", "unauthorized", "timeout", "network_error"))
+
+
+def auth_hold_seconds() -> float:
+    """Cross-run hold lifetime. A missing or invalid value is ten minutes; zero disables it."""
+    raw = os.environ.get("JAMSESSION_AUTH_HOLD")
+    if raw is None or raw == "":
+        return float(AUTH_HOLD_SECONDS)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return float(AUTH_HOLD_SECONDS)
+    if value != value or value in (float("inf"), float("-inf")) or value < 0:
+        return float(AUTH_HOLD_SECONDS)
+    return value
+
+
+def auth_pool(provider: str, account: str = "") -> tuple[str, str]:
+    """The pool a run or a probe belongs to, using the same default as routing."""
+    provider = canonical(provider)
+    account = "" if account in ("", "-", "@default") else account
+    if account and not NAME.fullmatch(account):
+        raise AccountError(f"invalid account '{account}'")
+    if not account:
+        try:
+            account = default_account(provider)
+        except AccountError:
+            account = ""
+    return provider, account
+
+
+def _auth_accounts_file() -> str:
+    try:
+        return os.path.abspath(os.path.expanduser(str(accounts_path())))
+    except (OSError, AccountError):
+        return ""
+
+
+def _auth_identity(provider: str, account: str = "") -> tuple[str, str, str] | None:
+    """Identity for a stored observation, or None for an exempt pool."""
+    provider, account = auth_pool(provider, account)
+    if (provider, account) in AUTH_EXEMPT_POOLS:
+        return None
+    return provider, account, _auth_accounts_file()
+
+
+def _auth_key(provider: str, account: str, accounts_file: str) -> str:
+    return f"{provider}:{account}\0{accounts_file}"
+
+
+def _auth_read_file(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeError):
+        return {}
+    if not isinstance(data, dict) or not isinstance(data.get("pools"), dict):
+        return {}
+    return data
+
+
+def read_auth_state() -> dict:
+    """Stored auth observations. Corruption or a missing file is an empty state."""
+    return _auth_read_file(auth_state_path())
+
+
+def _auth_entry(data: dict, provider: str, account: str, accounts_file: str) -> dict | None:
+    entry = data.get("pools", {}).get(_auth_key(provider, account, accounts_file))
+    return entry if isinstance(entry, dict) else None
+
+
+def _auth_status(value) -> str:
+    return value if isinstance(value, str) and value in AUTH_STATUSES else "unverified"
+
+
+def _auth_code(value) -> str:
+    text = str(value or "").strip().lower()
+    return text if text in AUTH_CODES else ""
+
+
+def auth_observation(entry: dict) -> dict:
+    result = {"status": _auth_status(entry.get("status"))}
+    if code := _auth_code(entry.get("code")):
+        result["code"] = code
+    return result
+
+
+def _auth_number(value) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def _auth_write(change) -> dict | None:
+    """Merge one observation into the state under a lock. Failure leaves the run alone."""
+    path = auth_state_path()
+    lock_path = path.with_name(path.name + ".lock")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lock = open(lock_path, "a")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    except OSError:
+        return None
+    try:
+        data = _auth_read_file(path)
+        if not isinstance(data.get("pools"), dict):
+            data["pools"] = {}
+        data["schema_version"] = 1
+        entry = change(data)
+        if entry is None:
+            return None
+        temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        temporary.write_text(json.dumps(data) + "\n", encoding="utf-8")
+        os.chmod(temporary, 0o600)
+        temporary.replace(path)
+        os.chmod(path, 0o600)
+        os.chmod(lock_path, 0o600)
+        return entry
+    except OSError:
+        return None
+    finally:
+        lock.close()
+
+
+def _auth_pool_entry(data: dict, provider: str, account: str, accounts_file: str) -> dict:
+    key = _auth_key(provider, account, accounts_file)
+    entry = data["pools"].get(key)
+    if not isinstance(entry, dict):
+        entry = data["pools"][key] = {}
+    entry["provider"] = provider
+    entry["account"] = account
+    entry["accounts_file"] = accounts_file
+    return entry
+
+
+def record_auth_refusal(provider: str, account: str = "", code: str = "unauthorized",
+                        observed_at: float | None = None) -> dict | None:
+    """Store a run's confirmed auth failure and start its cross-run hold."""
+    identity = _auth_identity(provider, account)
+    if identity is None:
+        return None
+    provider, account, accounts_file = identity
+    code = _auth_code(code) or "unauthorized"
+    observed = now_timestamp() if observed_at is None else float(observed_at)
+
+    def change(data: dict) -> dict:
+        entry = _auth_pool_entry(data, provider, account, accounts_file)
+        previous = _auth_number(entry.get("observed_at"))
+        if previous is not None and observed < previous:
+            return entry
+        entry["status"] = "expired" if code == "token_expired" else "invalid"
+        entry["code"] = code
+        entry["observed_at"] = observed
+        entry["refused_at"] = observed
+        entry["hold_code"] = code
+        entry["hold_until"] = observed + auth_hold_seconds()
+        return entry
+
+    return _auth_write(change)
+
+
+def record_auth_probe(provider: str, account: str = "", status: str = "unverified",
+                      code: str = "", observed_at: float | None = None,
+                      started_at: float | None = None) -> dict | None:
+    """Store one probe observation, ignoring a result older than a later refusal.
+
+    `started_at` is when the probe began. Its result may only clear a hold or
+    create one when it began at or after the newest recorded refusal.
+    """
+    identity = _auth_identity(provider, account)
+    if identity is None:
+        return None
+    provider, account, accounts_file = identity
+    status = _auth_status(status)
+    code = _auth_code(code)
+    observed = float(now_timestamp() if observed_at is None else observed_at)
+    began = float(observed if started_at is None else started_at)
+    base = max(began, observed)
+
+    def change(data: dict) -> dict:
+        entry = _auth_pool_entry(data, provider, account, accounts_file)
+        # Overlapping probes are ordered by start, even when the older one
+        # finishes last. Neither can supersede a refusal observed after it began.
+        previous = _auth_number(entry.get("observed_at"))
+        if previous is not None and observed < previous:
+            return entry
+        for key in ("refused_at", "probe_started_at"):
+            stamp = _auth_number(entry.get(key))
+            if stamp is not None and began < stamp:
+                return entry
+        entry["status"] = status
+        if code:
+            entry["code"] = code
+        else:
+            entry.pop("code", None)
+        entry["observed_at"] = observed
+        entry["probe_started_at"] = began
+        if status == "ready":
+            entry["hold_until"] = 0
+            entry.pop("hold_code", None)
+        elif status in ("expired", "invalid", "unauthenticated"):
+            entry["hold_code"] = code or "unauthorized"
+            entry["hold_until"] = base + auth_hold_seconds()
+        return entry
+
+    return _auth_write(change)
+
+
+def classify_codex_probe(reply: dict) -> dict:
+    unknown = {"status": "unverified"}
+    if not isinstance(reply, dict) or type(reply.get("id")) is not int or reply["id"] != 2 or "method" in reply:
+        return unknown
+    if "result" in reply:
+        result = reply["result"]
+        if not isinstance(result, dict) or "error" in reply:
+            return unknown
+        limits = result.get("rateLimitsByLimitId")
+        if not isinstance(limits, dict):
+            return unknown
+        for bucket in limits.values():
+            if not isinstance(bucket, dict):
+                continue
+            for name in ("primary", "secondary"):
+                window = bucket.get(name)
+                if isinstance(window, dict) and type(window.get("usedPercent")) in (int, float):
+                    return {"status": "ready"}
+        return unknown
+    error = reply.get("error")
+    if not isinstance(error, dict):
+        return unknown
+    fields = [error.get("message"), error.get("code")]
+    data = error.get("data")
+    if isinstance(data, dict):
+        fields.extend(data.get(key) for key in ("code", "auth_error_code", "status"))
+    text = " ".join(str(field) for field in fields if isinstance(field, (str, int))).lower()
+    if re.search(r"timed? ?out|timeout", text):
+        return {"status": "unreachable", "code": "timeout"}
+    if re.search(r"network|connection (?:error|failed|reset|refused)|dns error|error sending request|transport error", text):
+        return {"status": "unreachable", "code": "network_error"}
+    if re.search(r"token_expired|token (?:has |is )?expired|expired (?:access |authentication )?token", text):
+        return {"status": "expired", "code": "token_expired"}
+    if re.search(r"invalid[ _-]api[ _-]key|api key (?:is )?(?:invalid|rejected)", text):
+        return {"status": "invalid", "code": "invalid_key"}
+    if re.search(r"not (?:logged|signed) in|no credentials|missing credentials|login required|not authenticated|unauthenticated", text):
+        return {"status": "unauthenticated"}
+    if re.search(r"\b401\b|unauthorized|(?:unknown|invalid|revoked)[ _-]token|token (?:is )?(?:invalid|revoked|rejected)", text):
+        return {"status": "invalid", "code": "unauthorized"}
+    return unknown
+
+
+def codex_account_rpc(binary: str) -> tuple[dict, dict]:
+    """Read only the account response. Close stdin as soon as it arrives."""
+    requests = (
+        b'{"method":"initialize","id":1,"params":{"clientInfo":{"name":"jamsession","title":"Jam Session",'
+        b'"version":"1"},"capabilities":{"experimentalApi":true,"requestAttestation":false}}}\n'
+        b'{"method":"account/rateLimits/read","id":2}\n'
+    )
+    deadline = time.monotonic() + 5
+    try:
+        process = subprocess.Popen([binary, "app-server", "--stdio"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL, start_new_session=True, bufsize=0)
+    except OSError:
+        return {"status": "unverified"}, {}
+    try:
+        try:
+            process.stdin.write(requests)
+        except BrokenPipeError:
+            pass
+        pending = b""
+        while time.monotonic() < deadline:
+            if not select.select([process.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
+                break
+            chunk = process.stdout.read(65536)
+            if not chunk:
+                return {"status": "unverified"}, {}
+            lines = (pending + chunk).split(b"\n")
+            pending = lines.pop()
+            for line in lines:
+                try:
+                    reply = json.loads(line)
+                except (ValueError, UnicodeError):
+                    continue
+                if isinstance(reply, dict) and reply.get("id") == 2 and "method" not in reply:
+                    return classify_codex_probe(reply), reply
+        return {"status": "unreachable", "code": "timeout"}, {}
+    finally:
+        process.stdin.close()
+        process.stdout.close()
+        try:
+            process.wait(timeout=max(0, min(0.25, deadline - time.monotonic())))
+        except subprocess.TimeoutExpired:
+            pass
+        # A wrapper may have exited while its child still owns a pipe.
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
+
+
+def hold_active(entry: dict, now: float) -> bool:
+    return auth_hold_seconds() > 0 and (_auth_number(entry.get("hold_until")) or 0) > now
+
+
+def observe_auth(provider: str, account: str, mode: str) -> dict:
+    identity = _auth_identity(provider, account)
+    if identity is None:
+        return {"status": "skipped"}
+    provider, account, _ = identity
+    unknown = {"status": "unverified"}
+    started = now_timestamp()
+    if mode != "check":
+        entry = _auth_entry(read_auth_state(), *identity) or {}
+        observed = _auth_number(entry.get("observed_at"))
+        fresh = observed is not None and 0 <= started - observed < AUTH_PROBE_FRESH_SECONDS
+        status = _auth_status(entry.get("status"))
+        if fresh and (mode == "doctor" or status not in ("ready", "unverified")):
+            return auth_observation(entry)
+        if (provider != "codex" or mode == "usage") and hold_active(entry, started):
+            return auth_observation(entry)
+    if provider != "codex":
+        return unknown
+    cli = os.environ.get("JAMSESSION_CLI")
+    if not cli:
+        folder = Path(__file__).resolve().parent
+        cli = str((folder.parent if folder.name == "usage" else folder) / "jamsession")
+    spec = f"codex:{account}" if account else "codex"
+    try:
+        output = subprocess.run([cli, "_auth-check", spec, mode], capture_output=True, timeout=10)
+        probe = json.loads(output.stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return unknown
+    if output.returncode or not isinstance(probe, dict):
+        return unknown
+    observation = auth_observation(probe)
+    winner = record_auth_probe(provider, account, **observation, started_at=started)
+    if winner is not None:
+        if winner.get("probe_started_at") != started or auth_observation(winner) != observation:
+            return auth_observation(winner)
+    if mode in ("usage", "status") and "rateLimitsByLimitId" in probe:
+        observation["rateLimitsByLimitId"] = probe["rateLimitsByLimitId"]
+    return observation
+
+
+def doctor_auth(provider: str, account: str, directory: str) -> int:
+    if directory:
+        try:
+            probe = json.loads((Path(directory) / f"{provider}.{account}.json").read_text())
+        except (OSError, ValueError):
+            return 0
+    else:
+        probe = observe_auth(provider, account, "doctor")
+    status = probe["status"]
+    code = probe.get("code", "unauthorized")
+    if status == "expired" and provider == "codex":
+        action = (f"Run codex login using the CODEX_HOME configured for codex:{account}."
+                  if account else "Run: codex login")
+        print(f"Authentication: expired (token_expired). {action}")
+    elif status in ("expired", "invalid"):
+        print(f"Authentication: {status} ({code}). Reauthenticate with the provider CLI for {provider}:{account or '@default'}.")
+    elif status == "unauthenticated":
+        print("Authentication: unauthenticated.")
+    elif status == "unreachable":
+        print(f"Authentication: unreachable ({code}).")
+    return int(status in ("expired", "invalid", "unauthenticated"))
+
+
+def active_auth_hold(provider: str, account: str = "", now: float | None = None) -> dict | None:
+    """The stored hold covering this pool right now, or None."""
+    identity = _auth_identity(provider, account)
+    if identity is None:
+        return None
+    provider, account, accounts_file = identity
+    entry = _auth_entry(read_auth_state(), provider, account, accounts_file)
+    if not entry:
+        return None
+    current = now_timestamp() if now is None else float(now)
+    if not hold_active(entry, current):
+        return None
+    # A later timeout describes the probe, not the rejection that owns the hold.
+    hold = {"provider": provider, "account": account, "code": entry.get("hold_code", entry.get("code"))}
+    for key in ("status", "observed_at", "refused_at", "hold_until"):
+        if key in entry:
+            hold[key] = entry[key]
+    return hold
 
 
 def usage_ttl(provider: str = "") -> float:
@@ -1205,6 +1604,12 @@ def prepare(kind: str, provider: str, session: str, named: str) -> tuple[str, bo
     """
     provider = canonical(provider)
     named = "" if named in ("", "-") else named
+    if kind == "diagnostic":
+        account = named or default_account(provider)
+        try:
+            return account, False, runtime_env(provider, account) if account else {}
+        except (KeychainMissing, KeychainUnsafe) as error:
+            raise AccountError(f"cannot read keychain item {error.service}") from None
     chosen = resolve(provider, named)
     explicit = bool(named or os.environ.get(env_var(provider), ""))
     recorded = "" if kind == "new" or session == "new" else lookup(provider, session)
@@ -1398,6 +1803,44 @@ def _usage_summary(row: dict | None) -> str:
     if not parts:
         return "usage: unavailable"
     return "usage: " + "; ".join(parts)
+
+
+def command_check(args: list[str]) -> int:
+    as_json = "--json" in args
+    selectors = [arg for arg in args if arg != "--json"]
+    if len(selectors) > 1 or args.count("--json") > 1 or any(arg.startswith("-") for arg in selectors):
+        raise AccountError("accounts check takes [provider[:account]] [--json]")
+    providers = sys.stdin.read().splitlines()
+    loaded = load()
+    selected = ""
+    if selectors:
+        provider, selected = split_spec(selectors[0])
+        if provider not in providers:
+            raise AccountError(f"provider '{provider}' is not installed")
+        if selected and not any(item.name == selected for item in loaded.get(provider, [])):
+            raise AccountError(f"{provider} has no account '{selected}'")
+        providers = [provider]
+
+    rows = []
+    for provider in providers:
+        accounts = [selected] if selected else [item.name for item in loaded.get(provider, [])]
+        for account in accounts or [""]:
+            probe = observe_auth(provider, account, "check")
+            row = {"provider": provider, "account": account or "@default", "status": probe["status"]}
+            if "code" in probe:
+                row["code"] = probe["code"]
+            rows.append(row)
+    if as_json:
+        print(json.dumps(rows))
+    else:
+        for row in rows:
+            print(f"{row['provider']}:{row['account']}  {row['status']}")
+    statuses = {row["status"] for row in rows}
+    if statuses & {"expired", "invalid", "unauthenticated"}:
+        return 1
+    if statuses & {"unreachable", "unverified"}:
+        return 2
+    return 0
 
 
 def command_list(args: list[str]) -> None:
@@ -1646,6 +2089,27 @@ def main(argv: list[str]) -> int:
     if not argv:
         raise AccountError("usage: jamsession_accounts.py <prepare|record|names|list|env|add|store-usage>")
     command, args = argv[0], argv[1:]
+    if command == "codex-probe":
+        if len(args) != 2:
+            raise AccountError("codex-probe needs a binary and mode")
+        probe, reply = codex_account_rpc(args[0])
+        has_quota = probe["status"] == "ready"
+        if args[1] == "quota-only":
+            probe = {"status": "unverified"}
+        if has_quota and args[1] in ("usage", "status", "quota-only"):
+            probe["rateLimitsByLimitId"] = reply["result"]["rateLimitsByLimitId"]
+        print(json.dumps(probe))
+        return 0
+    if command == "auth-doctor":
+        return doctor_auth(*args)
+    if command == "auth-usage":
+        provider, account, directory = args
+        probe = observe_auth(provider, account, "status" if directory else "usage")
+        if directory:
+            observation = {key: probe[key] for key in ("status", "code") if key in probe}
+            (Path(directory) / f"{provider}.{account}.json").write_text(json.dumps(observation))
+        print(json.dumps(probe, separators=(",", ":")))
+        return 0
     if command == "prepare":
         if len(args) != 4:
             raise AccountError("prepare needs <new|resume|message|steer> <provider> <session> <account|->")
@@ -1671,6 +2135,8 @@ def main(argv: list[str]) -> int:
         for name in names(args[0]):
             print(name)
         return 0
+    if command == "check":
+        return command_check(args)
     if command == "list":
         command_list(args)
         return 0
@@ -1723,6 +2189,15 @@ def main(argv: list[str]) -> int:
         if len(args) != 4:
             raise AccountError("claude-cost needs <provider> <account> <json-file> <text-file>")
         claude_cost(*args)
+        return 0
+    if command == "auth-refusal":
+        if len(args) not in (3, 4):
+            raise AccountError("auth-refusal needs <provider> <account|-> <code> [observed-at]")
+        try:
+            observed = float(args[3]) if len(args) == 4 else now_timestamp()
+        except ValueError:
+            raise AccountError("auth-refusal needs a numeric observed-at") from None
+        record_auth_refusal(args[0], args[1], args[2], observed)
         return 0
     if command == "identity-warnings":
         if len(args) > 2:

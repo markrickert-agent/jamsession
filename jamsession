@@ -54,7 +54,7 @@ usage() {
 jamsession — one small interface for coding-agent CLIs
 
 Usage:
-  jamsession run [--stream] [--events <path>] [--worksheet <path>] <provider[:account]> <new|session> <model> <effort> <read|edit> <prompt>
+  jamsession run [--json] [--stream] [--events <path>] [--worksheet <path>] <provider[:account]> <new|session> <model> <effort> <read|edit> <prompt>
   jamsession run [--stream] [--events <path>] --failover [--allow-lower | --lowest-tier <tier>] [--min-usage <percent>] <provider[:account]> <new|session> <model> <effort> <read|edit> <prompt>
   jamsession run [--stream] [--events <path>] [--allow-lower | --lowest-tier <tier>] [--avoid=<family,...>] <tier> <new|session> <read|edit> <prompt>
   jamsession run [--stream] [--events <path>] --route <name> <new|session> <read|edit> <prompt>
@@ -73,9 +73,10 @@ Usage:
   jamsession models <provider>
   jamsession usage [provider[:account]] [--json]
   jamsession accounts add <claude|codex|grok> <name> [--link] [--kind api] [--budget <usd>] [--keychain KEY=service]
-  jamsession accounts list
-  jamsession status [provider]
-  jamsession doctor [provider]
+  jamsession accounts list [provider]
+  jamsession accounts check [provider[:account]] [--json]
+  jamsession status [provider[:account]]
+  jamsession doctor [provider[:account]]
   jamsession providers
   jamsession init
   jamsession make-adapter <provider> [--force]
@@ -108,6 +109,7 @@ EOF
 # Temporary files live in a private mktemp directory rather than a predictable
 # path, so a hostile file in a shared /tmp cannot be targeted or substituted.
 JAMSESSION_TEMP_DIR=""
+if [ "${JAMSESSION_FAILOVER_STEP:-0}" != 1 ]; then unset JAMSESSION_REFUSAL_RESULT; fi
 
 clean_temp_dir() {
   [ -n "$JAMSESSION_TEMP_DIR" ] || return 0
@@ -119,8 +121,59 @@ make_temp_dir() {
   clean_temp_dir
   JAMSESSION_TEMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/jamsession.XXXXXX")" || \
     die "could not create a private temporary directory"
+  # A routed attempt already has a private result file owned by the router.
+  if [ "$REFUSAL_JSON" -eq 1 ] && [ -z "${JAMSESSION_REFUSAL_RESULT:-}" ]; then
+    JAMSESSION_REFUSAL_RESULT="$JAMSESSION_TEMP_DIR/refusal"
+    export JAMSESSION_REFUSAL_RESULT
+    : >"$JAMSESSION_REFUSAL_RESULT"
+  fi
   trap 'clean_temp_dir' EXIT
   trap 'clean_temp_dir; exit 130' HUP INT TERM
+}
+
+# --- refusal records --------------------------------------------------------
+# An adapter appends one "kind provider account code message" line to the
+# private record. The launcher prints the human line the adapter emitted and,
+# with `run --json`, one compact JSON object describing the classified refusal.
+REFUSAL_JSON=0
+JAMSESSION_REFUSAL_PROVIDER="${PROVIDER:-}"
+JAMSESSION_REFUSAL_ACCOUNT=""
+
+# Picks this launch's own refusal line, matching its provider and pool. When
+# records disagree, the first one is the one the caller saw first.
+refusal_record() {
+  local record="${JAMSESSION_REFUSAL_RESULT:-}" kind provider account code message
+  [ -f "$record" ] || return 1
+  while IFS=' ' read -r kind provider account code message; do
+    [ -n "$kind" ] || continue
+    if [ -n "$JAMSESSION_REFUSAL_PROVIDER" ] && [ -n "$provider" ] &&
+      [ "$provider" != "$JAMSESSION_REFUSAL_PROVIDER" ]; then
+      continue
+    fi
+    if [ -n "$JAMSESSION_REFUSAL_ACCOUNT" ] && [ -n "$account" ] &&
+      [ "$account" != "$JAMSESSION_REFUSAL_ACCOUNT" ]; then
+      continue
+    fi
+    printf '%s %s %s %s %s\n' "$kind" "$provider" "$account" "$code" "$message"
+    return 0
+  done <"$record"
+  return 1
+}
+
+# Compact JSON with only the fixed fields; provider wording is never included.
+refusal_json() {
+  local kind="$1" provider="$2" account="$3" code="$4" message="$5"
+  printf '{"refusal":"%s","provider":"%s","account":"%s","code":"%s","message":"%s"}\n' \
+    "$kind" "$provider" "$account" "$code" "$message" >&2
+}
+
+refusal_report() {
+  local status=$? kind provider account code message mine
+  [ "$status" -eq 75 ] && [ "$REFUSAL_JSON" -eq 1 ] || return 0
+  mine="$(refusal_record)" || mine=""
+  [ -n "$mine" ] || return 0
+  IFS=' ' read -r kind provider account code message <<<"$mine"
+  refusal_json "$kind" "$provider" "$account" "$code" "$message"
 }
 
 bundled_skills() {
@@ -514,7 +567,7 @@ uninstall_command() {
 
 compact_usage() {
   cat >&2 <<'EOF'
-Usage: jamsession run [--stream] [--worksheet <path>] [--failover [--allow-lower | --lowest-tier <tier>] [--min-usage <n>]] <provider> <new|session> <model> <effort> <read|edit> <prompt>
+Usage: jamsession run [--json] [--stream] [--worksheet <path>] [--failover [--allow-lower | --lowest-tier <tier>] [--min-usage <n>]] <provider> <new|session> <model> <effort> <read|edit> <prompt>
        jamsession run [--stream] [--worksheet <path>] <tier> <new|session> <read|edit> <prompt>
        jamsession run [--stream] [--worksheet <path>] --route <name> <new|session> <read|edit> <prompt>
        jamsession route <name> [--json]
@@ -524,7 +577,7 @@ Usage: jamsession run [--stream] [--worksheet <path>] [--failover [--allow-lower
        jamsession recall --worksheet <path> [query] [options]
        jamsession watch <file> <text> [<provider> <session>] [options]
        jamsession <usage|status|doctor> [provider]
-       jamsession accounts <add|list|wrappers> [arguments]
+       jamsession accounts <add|list|wrappers|check> [arguments]
        jamsession <providers|init|make-adapter|skills|update|help>
        jamsession skills <list|install|uninstall> <name|all>
        jamsession uninstall
@@ -767,6 +820,7 @@ run_with_worksheet() {
   local adapter="$1" provider="$2" status=0 detail prompt_file
   shift 2
   make_temp_dir
+  trap 'refusal_report; clean_temp_dir' EXIT
   prompt_file="$JAMSESSION_TEMP_DIR/prompt"
   if [ "$5" = - ]; then cat >"$prompt_file"; else printf '%s' "$5" >"$prompt_file"; fi
   detail="$([ "$1" = new ] && printf new || printf resume) $2 $3 $4 in ${JAMSESSION_CWD:-$PWD}"
@@ -809,8 +863,13 @@ failover_helper() {
 # every candidate refused (a limit, quota or auth failure) or was skipped.
 failover_exec() {
   command -v "${JAMSESSION_PYTHON_BIN:-python3}" >/dev/null 2>&1 || die "$1 needs python3"
+  local helper
+  helper="$(failover_helper)"
   shift
-  JAMSESSION_CLI="$SCRIPT_DIR/$(basename "${BASH_SOURCE[0]}")" exec "${JAMSESSION_PYTHON_BIN:-python3}" "$(failover_helper)" "$@"
+  # The routing helper owns child records and its own summary; a nested private
+  # record path from this shell would make every attempt report on its own.
+  unset JAMSESSION_REFUSAL_RESULT JAMSESSION_REFUSAL_PROVIDER JAMSESSION_REFUSAL_ACCOUNT
+  exec "${JAMSESSION_PYTHON_BIN:-python3}" "$helper" "$@"
 }
 
 usage_helper() {
@@ -954,10 +1013,24 @@ note_session_line() {
 }
 
 launch_exec() {
+  if [ "$REFUSAL_JSON" -eq 1 ]; then
+    # A structured refusal needs control back after the child; inherited
+    # descriptors still pass the reply and diagnostics through unchanged.
+    launch_capture "$@"
+    return $?
+  fi
   if [ "${#ACCOUNT_ENV[@]}" -eq 0 ] && [ "${#ACCOUNT_UNSET[@]}" -eq 0 ]; then
     exec "$@"
   fi
   exec env ${ACCOUNT_UNSET[@]+"${ACCOUNT_UNSET[@]}"} ${ACCOUNT_ENV[@]+"${ACCOUNT_ENV[@]}"} "$@"
+}
+
+# Runs the launch as a child, then reports a classified refusal once.
+launch_capture() {
+  local status=0
+  trap 'refusal_report; clean_temp_dir' EXIT
+  with_account_env "$@" || status=$?
+  exit "$status"
 }
 
 account_session_tap() {
@@ -970,6 +1043,7 @@ account_session_tap() {
 
 launch_recorded() {
   local status=0
+  trap 'refusal_report; clean_temp_dir' EXIT
   { with_account_env "$@" 2>&1 1>&3 3>&- | account_session_tap
     status=${PIPESTATUS[0]}; } 3>&1
   exit "$status"
@@ -1205,11 +1279,27 @@ help_topic() {
     "") usage ;;
     accounts)
       cat <<EOF
-Usage: jamsession accounts list
+Usage: jamsession accounts list [provider]
+       jamsession accounts check [provider[:account]] [--json]
        jamsession accounts add <claude|codex|grok> <name> [--link] [--kind api] [--budget <usd>] [--keychain KEY=service]
        jamsession accounts wrappers
 
 Accounts file: $(accounts_file)
+
+Use check after signing in again. It bypasses the 60-second cache and checks
+Codex without a model prompt. A verified login clears the routing hold early.
+Other providers and unsupported Codex profiles report unverified. Only the
+configured copilot:local account is skipped.
+
+By default check lists installed providers in provider order and accounts in
+file order. Select one provider or one provider:account to narrow the check.
+Each line is provider:account, two spaces and a status. An unconfigured pool
+uses @default. --json prints an array of provider, account and status objects
+with an optional code. Exit 1 takes precedence over exit 2.
+
+  0  All accounts ready or skipped.
+  1  Any expired, invalid or unauthenticated account.
+  2  Any unreachable or unverified account, or invalid arguments.
 
 The first account for a provider is the default. add creates ~/.claude-<name>,
 ~/.codex-<name>, or ~/.grok-<name>, writes the accounts.toml entry, and prints
@@ -1366,7 +1456,7 @@ EOF
       ;;
     run)
       cat <<'EOF'
-Usage: jamsession run [--stream] [--events <path>] [--worksheet <path>] <provider[:account]> <new|session> <model> <effort> <read|edit> <prompt>
+Usage: jamsession run [--json] [--stream] [--events <path>] [--worksheet <path>] <provider[:account]> <new|session> <model> <effort> <read|edit> <prompt>
 
 Use `new` to create a session or pass an exact provider-native session ID to
 resume. Use `default` to let the provider choose its model or effort. A model
@@ -1400,7 +1490,25 @@ records the account. Resume reuses it, and naming a different account for that
 session is refused. See `jamsession help accounts`.
 
 A provider refusal (spend, usage or rate limit, quota, or auth failure) exits 75
-with a `refusal: <limit|auth>: ...` line. `--failover` then retries the same
+with a `refusal: <limit|auth>: ...` line. An auth refusal names the provider and
+pool: `refusal: auth: <provider>:<account>: <code>: <message>`, where the code is
+`token_expired`, `invalid_key` or `unauthorized`; an unconfigured pool is
+`@default`. The limit line keeps the provider's own wording. `run --json` adds
+one compact JSON object on stderr for a classified refusal:
+`{"refusal":"auth","provider":"codex","account":"work","code":"token_expired",
+"message":"Authentication token expired."}`. A successful run emits no record,
+and the reply stays on stdout. Put `--json` first, before routing options.
+Limit JSON uses the same fields with refusal and code set to `limit`.
+An unclassified direct exit 75 has no JSON record.
+
+Auth failures hold the account for 600 seconds (JAMSESSION_AUTH_HOLD).
+Zero disables cross-run holds. A verified login clears a hold early.
+Failover, tiers and saved routes honor holds even on named rungs. A direct
+`run provider:account` still attempts the account. Only configured copilot:local
+is exempt. An auth failure stops further attempts on that pool in this run.
+Streamed output, a tool action or an accepted turn stops automatic auth replay.
+
+`--failover` retries the same
 model through its other harnesses in models.toml (JAMSESSION_MODELS overrides
 it), then the rest of its tier: the groups.toml group holding it at that effort.
 `--allow-lower` permits cheaper tiers and `--lowest-tier <tier>` only down to
@@ -1410,10 +1518,15 @@ codex/gpt, gemini, grok, swe, wonder; another name matches a provider), for a
 second opinion from a different family.
 A route takes `allow_lower` or `lowest_tier` the same way. A pool `jamsession
 usage` shows below `--min-usage` percent (default 25) is skipped before it is
-tried, including the one you named. `--min-usage 0` tries every pool. A via
+tried, including the one you named. `--min-usage 0` bypasses only usage floors. A via
 entry may set `account` so each login is its own pool. When every candidate
 refuses or is skipped, it exits 75 with "all routes refused" and prints no
-answer. Failover starts a new session, buffers the reply, and ends with
+answer. Each pool gets one result in ladder order. With `--json`, stderr
+includes one `routes_exhausted` refusal with a `candidates` array. Each entry
+has provider, account, reason (auth, limit or other) and a code for auth.
+Successful fallback emits no refusal JSON. A final auth refusal after
+possible execution emits the single-attempt object.
+Failover starts a new session, buffers the reply, and ends with
 `ran: provider=... model=... effort=... session=new|resumed`. The provider
 field includes `:account` when one was selected.
 `--route <name>` runs a JAMSESSION_ROUTES route the same way; `jamsession route
@@ -1616,8 +1729,12 @@ EOF
 Usage: jamsession usage [provider[:account]] [--json]
 
 Shows subscription usage for the eight bundled providers, or one provider.
-Each named account is reported on its own rows; the JSON `account` field
-names the login. The collector uses Bash and system tools; some readers need
+With multiple accounts the JSON `account` field names the login. A single
+account stays untagged. Known rejected logins show `auth expired` or
+`auth invalid`. Their JSON rows keep status `unavailable`, empty windows and
+error code `auth_expired` or `auth_invalid`. Other quota failures do not
+establish expiry. Use `accounts check` after signing in again.
+The collector uses Bash and system tools. Some readers need
 system Python 3. Account env applies only while that account is read.
 Exit 0 means complete, 2 means partial, and 1 means no requested usage was read.
 Devin reads its startup subscription screen. Muse reads last-observed quota
@@ -1631,19 +1748,26 @@ EOF
       ;;
     status)
       cat <<'EOF'
-Usage: jamsession status [provider]
+Usage: jamsession status [provider[:account]]
 
 Shows provider authentication/readiness followed by available subscription
 usage. Use this for the normal overview; use `doctor` when diagnosing a failed
-provider and `usage --json` for scripts.
+provider and `usage --json` for scripts. Codex readiness uses the same
+authenticated request as usage. After 60 seconds status can verify a held
+account again. A successful check clears its hold. Confirmed bad or missing
+credentials fail status. Missing quota alone does not. See `help accounts`
+for a forced check and machine-readable results.
 EOF
       ;;
     doctor)
       cat <<'EOF'
-Usage: jamsession doctor [provider]
+Usage: jamsession doctor [provider[:account]]
 
-Runs provider authentication and installation diagnostics without collecting
-subscription usage.
+Runs installation and login diagnostics. Codex checks the native rate-limit
+endpoint without a prompt and can reuse a result for 60 seconds. Expired,
+invalid or missing credentials fail the check. A timeout is unreachable.
+Other providers retain their native diagnostics. Use `accounts check` to
+force verification and distinguish unsupported or unreachable accounts.
 EOF
       ;;
     list|models|which)
@@ -1677,7 +1801,10 @@ doctor_account() {
     PROVIDER="$provider"
     ACCOUNT_NAME="$account"
     unset "$env_name"
-    prepare_account new new
+    if command -v "${JAMSESSION_PYTHON_BIN:-python3}" >/dev/null 2>&1; then
+      "${JAMSESSION_PYTHON_BIN:-python3}" "$(accounts_helper)" auth-doctor "$provider" "$account" "$STATUS_DIR" || exit 1
+    fi
+    prepare_account diagnostic new
     with_account_env "$adapter" doctor
   )
 }
@@ -1715,11 +1842,7 @@ doctor_provider() {
   done <<<"$account_list"
   if [ "$count" -le 1 ]; then
     [ "$inline_header" -eq 0 ] || printf '\n%s:\n' "$PROVIDER"
-    if [ -n "$only" ]; then
-      doctor_account "$PROVIDER" "$only" "$adapter" || failures=1
-    else
-      "$adapter" doctor || failures=1
-    fi
+    doctor_account "$PROVIDER" "$only" "$adapter" || failures=1
     doctor_identity_warnings "$PROVIDER"
     return "$failures"
   fi
@@ -1741,8 +1864,16 @@ doctor_provider() {
 EVENTS_CONFIG="${EVENTS_ENV:-${JAMSESSION_EVENTS:-}}"
 if [ "${JAMSESSION_PROVIDER_CHILD:-0}" = 1 ]; then EVENTS_CONFIG="$EVENTS_ENV"; fi
 unset JAMSESSION_EVENTS
+STATUS_DIR=""
 
 case "$command_name" in
+  _auth-check)
+    split_provider "$1"
+    [ "$PROVIDER" = codex ] || die "only Codex supports a live check"
+    adapter="$(require_adapter "$PROVIDER")"
+    prepare_account diagnostic new
+    with_account_env "$adapter" auth-check "$(accounts_helper)" "${2:-check}"
+    ;;
   inbox)
     inbox_command "$@"
     exit $?
@@ -1780,6 +1911,8 @@ case "$command_name" in
   run)
     WORKSHEET=""
     STREAM=0
+    # `run --json` adds one structured refusal record; it is not a routing flag.
+    if [ "${1:-}" = --json ]; then REFUSAL_JSON=1; shift; fi
     EVENTS="${EVENTS_CONFIG:-}"
     [ "${JAMSESSION_FAILOVER_STEP:-0}" != 1 ] || EVENTS="$FAILOVER_EVENTS"
     failover_args=()
@@ -1817,8 +1950,11 @@ case "$command_name" in
     fi
     # Four arguments name a tier (groups.toml `tiers`) in place of provider, model and effort.
     if [ "${#failover_args[@]}" -gt 0 ] || [ $# -eq 4 ]; then
+      [ "$REFUSAL_JSON" -eq 0 ] || failover_args+=(--json)
       [ -z "$WORKSHEET" ] || failover_args+=(--worksheet "$WORKSHEET")
       [ "$STREAM" -eq 0 ] || failover_args+=(--stream)
+      JAMSESSION_CLI="$SCRIPT_DIR/$(basename "${BASH_SOURCE[0]}")"
+      export JAMSESSION_CLI
       failover_exec run run ${failover_args[@]+"${failover_args[@]}"} "$@"
     fi
     [ $# -eq 6 ] || die "run needs [--stream] [--worksheet <path>] <provider[:account]> <new|session> <model> <effort> <read|edit> <prompt>"
@@ -1827,6 +1963,17 @@ case "$command_name" in
     case "$4" in read|edit) ;; *) die "access must be read or edit" ;; esac
     adapter="$(require_adapter "$PROVIDER")"
     if [ "$1" = new ]; then prepare_account new "$1"; else prepare_account resume "$1"; fi
+    JAMSESSION_REFUSAL_PROVIDER="$PROVIDER"
+    # Only a configured pool has a name; an unconfigured provider reports @default.
+    if [ -n "${RESOLVED_ACCOUNT:-}" ]; then
+      JAMSESSION_REFUSAL_ACCOUNT="$RESOLVED_ACCOUNT"
+    elif [ -n "${ACCOUNT_NAME:-}" ]; then
+      JAMSESSION_REFUSAL_ACCOUNT="$ACCOUNT_NAME"
+    else
+      JAMSESSION_REFUSAL_ACCOUNT="@default"
+    fi
+    export JAMSESSION_REFUSAL_PROVIDER JAMSESSION_REFUSAL_ACCOUNT
+    if [ "$REFUSAL_JSON" -eq 1 ] && [ -z "$WORKSHEET" ]; then make_temp_dir; fi
     launch_usage_line
     if [ -n "$WORKSHEET" ]; then
       run_with_worksheet "$adapter" "$PROVIDER" "$@"
@@ -1874,44 +2021,38 @@ case "$command_name" in
     exec "$(usage_helper)" "$@"
     ;;
   accounts)
-    [ $# -ge 1 ] || die "accounts needs add, list or wrappers"
-    case "$1" in
-      add|list|wrappers) ;;
-      *) die "accounts needs add, list or wrappers" ;;
-    esac
     command -v "${JAMSESSION_PYTHON_BIN:-python3}" >/dev/null 2>&1 || die "accounts needs python3"
+    case "${1:-}" in
+      check) exec "${JAMSESSION_PYTHON_BIN:-python3}" "$(accounts_helper)" "$@" < <(list_adapters) ;;
+      add|list|wrappers) ;;
+      *) die "accounts needs add, list, wrappers or check" ;;
+    esac
     exec "${JAMSESSION_PYTHON_BIN:-python3}" "$(accounts_helper)" "$@"
     ;;
-  status)
-    [ $# -le 1 ] || die "status takes at most one provider"
-    status_provider="${1:-}"
+  status|doctor)
+    [ $# -le 1 ] || die "$command_name takes at most one provider"
+    if [ "$command_name" = status ]; then
+      make_temp_dir
+      STATUS_DIR="$JAMSESSION_TEMP_DIR"
+      JAMSESSION_STATUS_DIR="$STATUS_DIR" "$(usage_helper)" "$@" >"$STATUS_DIR/usage" || true
+    fi
     doctor_status=0
-    if [ -n "$status_provider" ]; then
-      doctor_provider "$status_provider" 0 || doctor_status=$?
-      printf '\nUsage:\n'
-      "$(usage_helper)" "$status_provider" || true
+    if [ $# -eq 1 ]; then
+      doctor_provider "$1" 0 || doctor_status=$?
     else
-      "$0" doctor || doctor_status=$?
+      while IFS= read -r provider; do
+        [ -n "$provider" ] || continue
+        doctor_provider "$provider" 1 || doctor_status=$((doctor_status + 1))
+      done < <(list_adapters)
+    fi
+    if [ -n "$STATUS_DIR" ]; then
       printf '\nUsage:\n'
-      "$(usage_helper)" || true
+      cat "$STATUS_DIR/usage"
     fi
     # Status is the normal readiness check. Usage is useful context, but some
     # provider CLIs do not expose it to a non-interactive terminal. Do not turn
     # an otherwise ready provider into a failed preflight for that limitation.
     exit "$doctor_status"
-    ;;
-  doctor)
-    [ $# -le 1 ] || die "doctor takes at most one provider"
-    if [ $# -eq 1 ]; then
-      doctor_provider "$1" 0
-      exit $?
-    fi
-    failures=0
-    while IFS= read -r provider; do
-      [ -n "$provider" ] || continue
-      doctor_provider "$provider" 1 || failures=$((failures + 1))
-    done < <(list_adapters)
-    exit "$failures"
     ;;
   providers|adapters|agents)
     [ $# -eq 0 ] || die "$command_name takes no arguments"

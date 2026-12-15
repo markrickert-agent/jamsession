@@ -26,10 +26,17 @@ jamsession_adapter_setup() {
 
   JAMSESSION_EVENTS_ACTIVE="$events_path"
   export -n JAMSESSION_EVENTS_ACTIVE
+  # A private refusal record is for launchers, never for provider processes.
+  JAMSESSION_REFUSAL_RECORD="${JAMSESSION_REFUSAL_RESULT:-}"
+  export -n JAMSESSION_REFUSAL_RECORD
+  unset JAMSESSION_REFUSAL_RESULT
   # A provider-launched Jam Session command can choose its own event file.
   [ -z "$events_path" ] || export JAMSESSION_PROVIDER_CHILD=1
   unset JAMSESSION_EVENTS JAMSESSION_EVENTS_PATH JAMSESSION_FAILOVER_STEP \
-    JAMSESSION_EVENT_SESSION_MARKER JAMSESSION_STREAM JAMSESSION_STREAM_CLI
+    JAMSESSION_EVENT_SESSION_MARKER JAMSESSION_STREAM JAMSESSION_STREAM_CLI \
+    JAMSESSION_REFUSAL_LIMIT_FILE JAMSESSION_REFUSAL_TEXT \
+    JAMSESSION_REFUSAL_ERROR_TEXT JAMSESSION_REFUSAL_REPLY_TEXT \
+    JAMSESSION_REFUSAL_PROVIDER JAMSESSION_REFUSAL_ACCOUNT
   if [ -n "$JAMSESSION_EVENTS_ACTIVE" ] && \
     { [ ! -f "$ADAPTER_DIR/_jamsession_events.py" ] || ! command -v "${JAMSESSION_PYTHON_BIN:-python3}" >/dev/null 2>&1; }; then
     printf 'warning: writing events needs Python 3 and the installed event helper\n' >&2
@@ -350,29 +357,162 @@ jamsession_json_string() {
 # callers such as `run --failover` never read provider wording themselves.
 JAMSESSION_REFUSAL_STATUS=75
 JAMSESSION_REFUSAL_LIMIT='(usage|spend|spending|rate|token|monthly|weekly|daily|hourly|5-hour|session|credit)[ _-]limit|hit your [a-z -]{0,30}limit|limit (reached|exceeded)|quota|resource[ _-]exhausted|out of (credits|tokens)|insufficient[ _-](credits|balance|quota|funds)|credit balance is too low|too many requests|exceeded your'
-JAMSESSION_REFUSAL_AUTH='not (logged|signed) in|not authenticated|unauthenticated|no authentication|please (run )?/?log ?in|(log|sign) ?in again|run [a-z-]+ (auth )?login|invalid[ _-](api[ _-]?key|token|credentials|x-api-key)|unauthori[sz]ed|authentication (required|failed|error)|(oauth )?token (has )?(expired|been revoked)'
+# Expiry evidence is checked first, then rejected keys, then a missing login.
+JAMSESSION_REFUSAL_AUTH_EXPIRED='(token|session|credentials?)[ _-]((has|is) )?expired|expired (access |authentication |oauth )?token'
+JAMSESSION_REFUSAL_AUTH_INVALID_KEY='invalid[ _-](api[ _-]?key|x-api-key)|api[ _-]key.{0,40}(invalid|rejected|not valid)|incorrect api key'
+JAMSESSION_REFUSAL_AUTH_LOGIN='not (logged|signed) in|not authenticated|unauthenticated|no authentication|no credentials|missing (api[ _-]?key|credentials)|please (run )?/?(re)?(log ?in|authenticate|sign in)|(log|sign) ?in again|run [a-z-]+ (auth )?login|unauthori[sz]ed|authentication[ _-](required|failed|error)|invalid[ _-](token|credentials)|(token|session|credentials?) (has been revoked|is invalid)'
+# Only structured provider diagnostics carry enough context for a bare 401.
+JAMSESSION_REFUSAL_AUTH_HTTP='(^|[^[:alnum:]_])401([^[:alnum:]_]|$)|unauthori[sz]ed|authentication[ _-]error'
+JAMSESSION_REFUSAL_AUTH_STRUCTURED='"(error|message|type|status|code)"[[:space:]]*:[[:space:]]*"[^"]*('"$JAMSESSION_REFUSAL_AUTH_HTTP"')|"error"[[:space:]]*:[[:space:]]*"[^"]*('"$JAMSESSION_REFUSAL_AUTH_LOGIN"')'
+JAMSESSION_REFUSAL_AUTH_PROVIDER='^[[:space:]]*(error:|warning:|fatal:|[a-z_.-]+:).*('"$JAMSESSION_REFUSAL_AUTH_HTTP"')'
+# A short reply is assistant prose unless a whole line is a login diagnostic.
+JAMSESSION_REFUSAL_AUTH_REPLY_EXPIRED='^[[:space:]]*(your )?(authentication |oauth |api |access )?token[ _-]((has|is) )?expired([[:space:],.:;·!?_-]|$)'
+JAMSESSION_REFUSAL_AUTH_REPLY_INVALID='^[[:space:]]*(invalid[ _-]api[ _-]?key|incorrect api key)([[:space:],.:;·!?_-]|$)'
+JAMSESSION_REFUSAL_AUTH_REPLY_LOGIN='^[[:space:]]*('"$JAMSESSION_REFUSAL_AUTH_LOGIN"')([[:space:],.:;·!?_-]|$)'
 
-# Prints the status the adapter should exit with. A failed run is classified
-# from its error files and the reply's last lines, including an empty successful
-# reply. Nonblank success is classified only from a short reply, since providers
-# print limit warnings on stderr during runs that still succeed.
+# Returns the one-line evidence that first matches an extended regular
+# expression in a line-oriented text, or fails.
+jamsession_refusal_match() {
+  local pattern="$1" text="${2-$JAMSESSION_REFUSAL_TEXT}"
+  printf '%s\n' "$text" | grep -Ei -m 1 -- "$pattern"
+}
+
+# Prints the normalized auth code. Expiry evidence wins over a rejected key,
+# which wins over a missing login. Error streams are diagnostic context; a reply
+# must carry a standalone login line, so assistant prose cannot classify.
+jamsession_auth_code() {
+  local diagnostic="$JAMSESSION_REFUSAL_ERROR_TEXT" reply="$JAMSESSION_REFUSAL_REPLY_TEXT"
+  if jamsession_refusal_match "$JAMSESSION_REFUSAL_AUTH_EXPIRED" "$diagnostic" >/dev/null ||
+    jamsession_refusal_match "$JAMSESSION_REFUSAL_AUTH_REPLY_EXPIRED" "$reply" >/dev/null; then
+    printf 'token_expired\n'
+    return 0
+  fi
+  if jamsession_refusal_match "$JAMSESSION_REFUSAL_AUTH_INVALID_KEY" "$diagnostic" >/dev/null ||
+    jamsession_refusal_match "$JAMSESSION_REFUSAL_AUTH_REPLY_INVALID" "$reply" >/dev/null; then
+    printf 'invalid_key\n'
+    return 0
+  fi
+  if jamsession_refusal_match "$JAMSESSION_REFUSAL_AUTH_LOGIN" "$diagnostic" >/dev/null ||
+    jamsession_refusal_match "$JAMSESSION_REFUSAL_AUTH_REPLY_LOGIN" "$reply" >/dev/null; then
+    printf 'unauthorized\n'
+    return 0
+  fi
+  if jamsession_refusal_match "$JAMSESSION_REFUSAL_AUTH_STRUCTURED" >/dev/null ||
+    jamsession_refusal_match "$JAMSESSION_REFUSAL_AUTH_PROVIDER" "$diagnostic" >/dev/null; then
+    printf 'unauthorized\n'
+    return 0
+  fi
+  return 1
+}
+
+# Picks the text used for refusal classification. Failures scan their error
+# files and the reply's last lines, including an empty successful reply.
+# Nonblank success is classified only from a short reply, since providers print
+# limit warnings on stderr during runs that still succeed. Codex supplies
+# terminal events separately from auxiliary stderr on successful exits.
+jamsession_refusal_select() {
+  local status="$1" reply="$2" failed=0
+  shift 2
+  JAMSESSION_REFUSAL_ERROR_TEXT=""
+  JAMSESSION_REFUSAL_REPLY_TEXT=""
+  if [ "$status" -ne 0 ] || ! grep -q '[^[:space:]]' "$reply" 2>/dev/null; then
+    failed=1
+    [ ! -f "$reply" ] || JAMSESSION_REFUSAL_REPLY_TEXT="$(tail -n 5 "$reply")"
+  elif [ -f "$reply" ] && [ "$(grep -c . "$reply")" -le 3 ]; then
+    JAMSESSION_REFUSAL_REPLY_TEXT="$(cat "$reply")"
+  fi
+  if [ "$failed" -eq 1 ] || [ -n "${JAMSESSION_REFUSAL_LIMIT_FILE:-}" ]; then
+    [ $# -eq 0 ] || JAMSESSION_REFUSAL_ERROR_TEXT="$(cat "$@" 2>/dev/null)"
+  fi
+  JAMSESSION_REFUSAL_TEXT="$JAMSESSION_REFUSAL_ERROR_TEXT"$'\n'"$JAMSESSION_REFUSAL_REPLY_TEXT"
+}
+
+# A refusal is published once. The provider's own wording never enters the
+# normalized record: only the provider, pool, code and a fixed message do.
+jamsession_refusal_message() {
+  case "$1" in
+    token_expired) printf 'Authentication token expired.\n' ;;
+    invalid_key) printf 'API key rejected.\n' ;;
+    unauthorized) printf 'Authentication required or rejected.\n' ;;
+    limit) printf 'Provider limit reached.\n' ;;
+    *) return 1 ;;
+  esac
+}
+
+jamsession_refusal_identity() {
+  local provider account
+  provider="${JAMSESSION_REFUSAL_PROVIDER:-${JAMSESSION_PROVIDER:-unknown}}"
+  account="${JAMSESSION_REFUSAL_ACCOUNT:-}"
+  if [ -z "$account" ]; then
+    if [ "${JAMSESSION_ACCOUNT_PROVIDER:-}" = "$provider" ] && [ -n "${JAMSESSION_ACCOUNT_NAME:-}" ]; then
+      account="$JAMSESSION_ACCOUNT_NAME"
+    else
+      account=@default
+    fi
+  fi
+  printf '%s:%s\n' "$provider" "$account"
+}
+
+# Record the observation when the provider refuses. A failed write must
+# leave the refusal and exit status intact.
+jamsession_record_auth_refusal() {
+  [ "$1" = auth ] || return 0
+  command -v "${JAMSESSION_PYTHON_BIN:-python3}" >/dev/null 2>&1 || return 0
+  local provider="${JAMSESSION_PROVIDER:-}" account="${JAMSESSION_ACCOUNT_NAME:-}" helper
+  [ -z "${JAMSESSION_ACCOUNT_PROVIDER:-}" ] || [ "$JAMSESSION_ACCOUNT_PROVIDER" = "$provider" ] || account=""
+  for helper in "${JAMSESSION_HOME:-}/usage/jamsession_accounts.py" \
+    "$ADAPTER_DIR/../usage/jamsession_accounts.py" \
+    "${JAMSESSION_HOME:-}/bin/jamsession_accounts.py" \
+    "$ADAPTER_DIR/../bin/jamsession_accounts.py"; do
+    [ -f "$helper" ] || continue
+    "${JAMSESSION_PYTHON_BIN:-python3}" "$helper" auth-refusal \
+      "$provider" "${account:--}" "$2" >&2 || true
+    return 0
+  done
+  return 0
+}
+
+jamsession_emit_refusal() {
+  local kind="$1" code="$2" detail="${3:-}" message="" identity
+  identity="$(jamsession_refusal_identity)"
+  if [ "$kind" = auth ]; then
+    message="$(jamsession_refusal_message "$code")"
+    detail="$message"
+    printf 'refusal: auth: %s: %s: %s\n' "$identity" "$code" "$message" >&2
+  elif [ "$kind" = limit ]; then
+    code=limit
+    message="$(jamsession_refusal_message limit)"
+    printf 'refusal: limit: %s\n' "$detail" >&2
+  fi
+  jamsession_event error "refusal: $kind: $detail"
+  # Native tool events can stay in the adapter capture even on a failed turn.
+  if [ "$kind" = auth ] && [ -n "${JAMSESSION_REFUSAL_RECORD:-}" ] && [ -n "$JAMSESSION_TEMP_DIR" ] &&
+    grep -Eiq '"(type|kind|step_type)"[[:space:]]*:[[:space:]]*"([^"]*tool[^"]*|command_?execution|command_output|file_?change|web_?search|function_call|agent_message)"' \
+      "$JAMSESSION_TEMP_DIR/events" "$JAMSESSION_TEMP_DIR/stream" "$JAMSESSION_TEMP_DIR/claude.stdout" \
+      "$JAMSESSION_TEMP_DIR/antigravity.stdout" 2>/dev/null; then
+    printf 'executed\n' >>"$JAMSESSION_REFUSAL_RECORD"
+  fi
+  [ -z "${JAMSESSION_REFUSAL_RECORD:-}" ] || \
+    printf '%s %s %s %s %s\n' "$kind" "${identity%%:*}" "${identity#*:}" "$code" "$message" \
+      >>"$JAMSESSION_REFUSAL_RECORD" 2>/dev/null || true
+  jamsession_record_auth_refusal "$kind" "$code"
+}
+
+# Prints the status the adapter should exit with.
 # Usage: status="$(jamsession_refusal_status <status> <reply-file> [error-file...])"
 jamsession_refusal_status() {
-  local status="$1" reply="$2" text="" kind="" evidence=""
+  local status="$1" reply="$2" evidence="" code=""
   shift 2
-  if [ "$status" -ne 0 ] || ! grep -q '[^[:space:]]' "$reply" 2>/dev/null; then
-    [ $# -eq 0 ] || text="$(cat "$@" 2>/dev/null)"
-    [ ! -f "$reply" ] || text="$text"$'\n'"$(tail -n 5 "$reply")"
-  elif [ -f "$reply" ] && [ "$(grep -c . "$reply")" -le 3 ]; then
-    text="$(cat "$reply")"
-  fi
-  if evidence="$(printf '%s\n' "$text" | grep -Ei -m 1 -- "$JAMSESSION_REFUSAL_LIMIT")"; then
-    kind=limit
-  elif evidence="$(printf '%s\n' "$text" | grep -Ei -m 1 -- "$JAMSESSION_REFUSAL_AUTH")"; then
-    kind=auth
+  jamsession_refusal_select "$status" "$reply" "$@"
+  if code="$(jamsession_auth_code)"; then
+    jamsession_emit_refusal auth "$code"
+  elif evidence="$(jamsession_refusal_match "$JAMSESSION_REFUSAL_LIMIT")" ||
+    { [ -n "${JAMSESSION_REFUSAL_LIMIT_FILE:-}" ] && ! grep -q '[^[:space:]]' "$reply" &&
+      evidence="$(grep -Eim 1 "$JAMSESSION_REFUSAL_LIMIT|(^|[^0-9])429([^0-9]|$)" "$JAMSESSION_REFUSAL_LIMIT_FILE")"; }; then
+    jamsession_emit_refusal limit limit "$(printf '%s' "$evidence" | cut -c 1-200)"
   else
     if [ "$status" -ne 0 ] && jamsession_events_enabled; then
-      evidence="$(printf '%s\n' "$text" | grep -m 1 '[^[:space:]]' | cut -c 1-200)"
+      evidence="$(printf '%s\n' "$JAMSESSION_REFUSAL_TEXT" | grep -m 1 '[^[:space:]]' | cut -c 1-200)"
       if [ "$status" -eq "$JAMSESSION_REFUSAL_STATUS" ]; then
         jamsession_event error "provider refused: ${evidence:-exit status $status}"
       else
@@ -382,8 +522,5 @@ jamsession_refusal_status() {
     printf '%s\n' "$status"
     return
   fi
-  evidence="$(printf '%s' "$evidence" | cut -c 1-200)"
-  printf 'refusal: %s: %s\n' "$kind" "$evidence" >&2
-  jamsession_event error "refusal: $kind: $evidence"
   printf '%s\n' "$JAMSESSION_REFUSAL_STATUS"
 }

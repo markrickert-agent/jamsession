@@ -186,9 +186,9 @@ run_agent() {
   mark="$DEVIN_EXHAUSTED_DIR/devin-exhausted-$(printf '%s' "$JAMSESSION_MODEL" | tr -c 'A-Za-z0-9._-' '_')"
   since="$(head -n 1 "$mark" 2>/dev/null)"
   if [[ "$since" =~ ^[0-9]+$ ]] && [ $(( $(date +%s) - since )) -lt "$DEVIN_EXHAUSTED_HOLD" ]; then
-    printf 'refusal: limit: Devin %s quota exhausted (remembered; retried after an hour)\n' "$JAMSESSION_MODEL" >&2
     jamsession_event session '' sessionId="$JAMSESSION_SESSION" model="$JAMSESSION_MODEL"
-    jamsession_event error "Devin $JAMSESSION_MODEL quota exhausted (remembered; retried after an hour)"
+    JAMSESSION_REFUSAL_ACCOUNT="${JAMSESSION_ACCOUNT_NAME:-@default}"
+    jamsession_emit_refusal limit limit "Devin $JAMSESSION_MODEL quota exhausted (remembered; retried after an hour)"
     exit "$JAMSESSION_REFUSAL_STATUS"
   fi
   model="$(resolve_model "$JAMSESSION_MODEL" "$JAMSESSION_EFFORT")" || exit $?
@@ -231,9 +231,19 @@ run_agent() {
     cat "$JAMSESSION_TEMP_DIR/out"
   fi
   cat "$JAMSESSION_TEMP_DIR/err" >&2
-  # Only Devin's own quota failure is remembered; a passing rate limit is not.
-  if [ "$status" -ne 0 ] && grep -Eiq -- 'quota|resource[ _-]exhausted|out of (credits|tokens)' \
-    "$JAMSESSION_TEMP_DIR/err" "$JAMSESSION_TEMP_DIR/out"; then
+  # Auth evidence wins over any simultaneous quota wording, so a rejected
+  # login never creates a remembered quota hold.
+  local auth_evidence=0
+  if [ "$status" -ne 0 ]; then
+    jamsession_refusal_select "$status" "$JAMSESSION_TEMP_DIR/out" "$JAMSESSION_TEMP_DIR/err"
+    jamsession_auth_code >/dev/null && auth_evidence=1
+  fi
+  status="$(jamsession_refusal_status "$status" "$JAMSESSION_TEMP_DIR/out" "$JAMSESSION_TEMP_DIR/err")"
+  # Only Devin's own final limit classification is remembered; a passing rate
+  # limit or an auth failure is not.
+  if [ "$status" -eq "$JAMSESSION_REFUSAL_STATUS" ] && [ "$auth_evidence" -eq 0 ] && \
+    grep -Eiq -- 'quota|resource[ _-]exhausted|out of (credits|tokens)' \
+      "$JAMSESSION_TEMP_DIR/err" "$JAMSESSION_TEMP_DIR/out"; then
     mkdir -p "$DEVIN_EXHAUSTED_DIR" && date +%s >"$mark"
   elif [ "$status" -eq 0 ]; then
     rm -f "$mark"
@@ -241,7 +251,6 @@ run_agent() {
   if [ -s "$JAMSESSION_TEMP_DIR/out" ]; then
     jamsession_event_reply <"$JAMSESSION_TEMP_DIR/out"
   fi
-  status="$(jamsession_refusal_status "$status" "$JAMSESSION_TEMP_DIR/out" "$JAMSESSION_TEMP_DIR/err")"
   if [ -n "$precreated" ]; then
     jamsession_session "$session_id"
     devin_acp_rename "$session_id"

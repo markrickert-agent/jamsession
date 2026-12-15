@@ -632,6 +632,11 @@ def route_session_owner(session: str) -> str:
 def owner_first(candidates: list[Candidate], session: str) -> list[Candidate]:
     """A resumed route session goes back to the pool that started it, when known."""
     owner = route_session_owner(session) if session != "new" else ""
+    if session != "new" and candidates and not owner:
+        provider = candidates[0].provider
+        recorded = accounts.lookup(provider, session)
+        if recorded:
+            owner = f"{provider}:{recorded}"
     found = next((item for item in candidates if owner and item.provider_arg() == owner), None)
     return [found] + [item for item in candidates if item is not found] if found is not None else candidates
 
@@ -733,21 +738,22 @@ def usage_snapshot() -> "Usage":
 
 
 def pool_of(candidate: Candidate) -> tuple[str, str]:
-    return candidate.provider, candidate.account or accounts.default_account(candidate.provider)
+    return accounts.auth_pool(candidate.provider, candidate.account)
 
 
 def rung_unavailable(candidate: Candidate, usage: "Usage", min_usage: float) -> bool:
     """True when this pool is refused or below its usage floor.
 
     Refused means the account cannot run (budget, keychain, unknown backend,
-    or an account name that is not in the accounts file). Unknown usage is
-    still available.
+    an active auth hold, or an account name that is not in the accounts file).
+    Unknown usage is still available.
     """
-    try:
-        reason = accounts.unavailable_reason(candidate.provider, candidate.account)
-    except accounts.AccountError:
+    if accounts.active_auth_hold(*pool_of(candidate)):
         return True
-    if reason:
+    try:
+        if accounts.unavailable_reason(candidate.provider, candidate.account):
+            return True
+    except accounts.AccountError:
         return True
     return bool(skip_reason(candidate, usage, min_usage))
 
@@ -811,8 +817,9 @@ def expand_route(name: str, balanced: bool = True, allow_lower: bool = False, lo
         result.update(kind="panel", size=size, candidates=panel_from_archetypes(
             names, routes, route_effort(route), result["skip_below_usage"], size))
     elif "from" in route:
+        members = [rung(entry) for entry in active_entries(route["from"], f"route '{name}'")]
         result.update(kind="panel", size=int(route.get("size", len(route["from"]))),
-                      candidates=drop_skipped([rung(entry) for entry in active_entries(route["from"], f"route '{name}'")]))
+                      candidates=[item for item in drop_skipped(members) if not accounts.active_auth_hold(*pool_of(item))])
     elif "group" in route or "tier" in route:
         group = route.get("group") or route.get("tier")
         if not isinstance(group, str) or not group:
@@ -1076,8 +1083,22 @@ class Usage:
 LAST_SESSION: dict[str, str] = {}  # the `session:` line of the latest attempt
 
 
+def read_refusal_record(record) -> dict:
+    record.seek(0)
+    for line in record:
+        if line == "executed\n":
+            LAST_SESSION["executed"] = "1"
+            continue
+        parts = line.rstrip("\n").split(" ", 4)
+        if len(parts) == 5 and parts[0] in ("auth", "limit"):
+            kind, provider, account, code, message = parts
+            return {"refusal": kind, "provider": provider, "account": account,
+                    "code": code, "message": message}
+    return {}
+
+
 def attempt(cli: str, worksheet: str, candidate: Candidate, session: str, access: str, prompt: bytes,
-            remember: bool = False, stream: bool = False, events: str = "") -> tuple[int, bytes]:
+            remember: bool = False, stream: bool = False, events: str = "") -> tuple[int, bytes, dict]:
     command = ([cli, "run"] + (["--stream"] if stream else [])
                + (["--worksheet", worksheet] if worksheet else [])
                + [candidate.provider_arg(), session, candidate.model, candidate.effort, access, "-"])
@@ -1093,11 +1114,13 @@ def attempt(cli: str, worksheet: str, candidate: Candidate, session: str, access
     # This child is the ladder, not the caller's choice. A bare default pool
     # must not warn again or switch to a later account.
     env["JAMSESSION_FAILOVER_STEP"] = "1"
-    if stream:
-        env["JAMSESSION_STREAM"] = "1"
-        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
-        emitted_any = False
-        emitted_nonwhite = False
+    with tempfile.NamedTemporaryFile(mode="r", encoding="utf-8") as record, tempfile.TemporaryFile() as reply:
+        env["JAMSESSION_REFUSAL_RESULT"] = record.name
+        if stream:
+            env["JAMSESSION_STREAM"] = "1"
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE if stream else reply,
+                                   stderr=subprocess.PIPE, env=env)
+        emitted = b""
 
         def feed() -> None:
             try:
@@ -1107,65 +1130,36 @@ def attempt(cli: str, worksheet: str, candidate: Candidate, session: str, access
                 pass
 
         def pump_stdout() -> None:
-            nonlocal emitted_any, emitted_nonwhite
-            try:
-                while True:
-                    chunk = process.stdout.read1(4096)
-                    if not chunk:
-                        break
-                    emitted_any = True
-                    if not emitted_nonwhite and chunk.strip():
-                        emitted_nonwhite = True
+            nonlocal emitted
+            with process.stdout:
+                while chunk := process.stdout.read1(4096):
+                    emitted = b"x" if emitted == b"x" or chunk.strip() else b" "
                     sys.stdout.buffer.write(chunk)
                     sys.stdout.buffer.flush()
-            finally:
-                process.stdout.close()
 
         writer = threading.Thread(target=feed, daemon=True)
-        reader = threading.Thread(target=pump_stdout, daemon=True)
         writer.start()
-        reader.start()
+        if stream:
+            reader = threading.Thread(target=pump_stdout, daemon=True)
+            reader.start()
         LAST_SESSION.clear()
         for line in process.stderr:
             if events and line.startswith(b"refusal: "):
                 LAST_SESSION["refusal"] = line.decode(errors="replace").strip()
+            if line.startswith((b"turn: ", b"tool: ", b"delivery: started", b"delivery: queued")):
+                LAST_SESSION["executed"] = "1"
             if line.startswith(b"session: "):
                 LAST_SESSION["id"] = line[len(b"session: "):].decode(errors="replace").strip()
                 if remember and LAST_SESSION["id"]:  # now, so a run stopped midway can still be resumed
                     remember_route_session(LAST_SESSION["id"], candidate)
             sys.stderr.buffer.write(line)
             sys.stderr.buffer.flush()
-        reader.join()
-        status = process.wait()
-        writer.join()
-        return status, (b"x" if emitted_nonwhite else (b" " if emitted_any else b""))
-
-    with tempfile.TemporaryFile() as reply:
-        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=reply, stderr=subprocess.PIPE, env=env)
-
-        def feed() -> None:
-            try:
-                process.stdin.write(prompt)
-                process.stdin.close()
-            except BrokenPipeError:
-                pass
-
-        writer = threading.Thread(target=feed, daemon=True)
-        writer.start()
-        LAST_SESSION.clear()
-        for line in process.stderr:
-            if events and line.startswith(b"refusal: "):
-                LAST_SESSION["refusal"] = line.decode(errors="replace").strip()
-            if line.startswith(b"session: "):
-                LAST_SESSION["id"] = line[len(b"session: "):].decode(errors="replace").strip()
-                if remember and LAST_SESSION["id"]:  # now, so a run stopped midway can still be resumed
-                    remember_route_session(LAST_SESSION["id"], candidate)
-            sys.stderr.buffer.write(line)
-            sys.stderr.buffer.flush()
+        if stream:
+            reader.join()
         status = process.wait()
         writer.join()
         reply.seek(0)
-        return status, reply.read()
+        return status, emitted if stream else reply.read(), read_refusal_record(record)
 
 
 def grok_out_of_credit(account: str = "") -> bool:
@@ -1222,7 +1216,7 @@ def skip_reason(candidate: Candidate, usage: Usage, min_usage: float) -> str:
             return "Grok balance exhausted"
     if candidate.provider == "devin" and devin_exhausted(candidate.model):
         return "Devin quota exhausted"
-    # --min-usage 0 tries every pool. A per-account floor replaces any other value.
+    # --min-usage 0 bypasses quota floors. A per-account floor replaces any other value.
     floor = min_usage
     if min_usage > 0:
         try:
@@ -1238,9 +1232,20 @@ def skip_reason(candidate: Candidate, usage: Usage, min_usage: float) -> str:
     return ""
 
 
+def report_exhausted(results: dict, json_output: bool) -> int:
+    for item in results.values():
+        suffix = f" ({item['code']})" if "code" in item else ""
+        print(f"failover: route result: {item['provider']}:{item['account']} {item['reason']}{suffix}", file=sys.stderr)
+    if json_output:
+        print(json.dumps({"refusal": "routes_exhausted", "candidates": list(results.values())},
+                         separators=(",", ":")), file=sys.stderr)
+    print("failover: all routes refused or were skipped; there is no answer", file=sys.stderr)
+    return REFUSAL
+
+
 def run(candidates: list[Candidate], session: str, access: str, prompt: bytes, *, cli: str, worksheet: str,
         min_usage: float, latest: "Latest | None" = None, remember: bool = False, stream: bool = False,
-        events: str = "") -> int:
+        events: str = "", json_output: bool = False) -> int:
     event_writer = None
     if events:
         try:
@@ -1257,15 +1262,24 @@ def run(candidates: list[Candidate], session: str, access: str, prompt: bytes, *
                 event_writer = None
                 events = ""
     if not candidates:
-        print("failover: all routes refused or were skipped; there is no answer", file=sys.stderr)
-        return REFUSAL
+        return report_exhausted({}, json_output)
     usage = Usage(cli)
     latest = latest or Latest()
     requested = candidates[0]
     if len(candidates) == 1:
         print(f"failover: {requested.model} is not in models.toml or any tier; no fallbacks", file=sys.stderr)
     tried, noted = 0, False
+    results = {}
     for index, candidate in enumerate(candidates):
+        pool = pool_of(candidate)
+        result = results.setdefault(pool, {"provider": pool[0], "account": pool[1] or "@default", "reason": "other"})
+        # Keep auth refusals in memory even if the persistent write failed.
+        hold = accounts.active_auth_hold(*pool)
+        if hold:
+            result.update(reason="auth", code=hold.get("code") or "unauthorized")
+        if result["reason"] == "auth":
+            print(f"failover: skipping {candidate.label()} (authentication hold)", file=sys.stderr)
+            continue
         try:
             candidate.model = latest.resolve(candidate.provider, candidate.model)
         except Unresolved as error:
@@ -1276,11 +1290,15 @@ def run(candidates: list[Candidate], session: str, access: str, prompt: bytes, *
         except accounts.AccountError as error:
             blocked = str(error)
         if blocked:
+            if blocked.startswith("monthly budget reached:"):
+                result["reason"] = "limit"
             print(f"failover: skipping {candidate.label()} ({blocked})", file=sys.stderr)
             continue
         # A resume keeps its own pool down to its last percent: a new session elsewhere loses the conversation.
         reason = skip_reason(candidate, usage, 0 if index == 0 and session != "new" else min_usage)
         if reason:
+            if reason.startswith(("usage ", "Grok balance exhausted", "Devin quota exhausted")):
+                result["reason"] = "limit"
             print(f"failover: skipping {candidate.label()} ({reason})", file=sys.stderr)
             continue
         this_session = session if index == 0 else "new"
@@ -1293,14 +1311,25 @@ def run(candidates: list[Candidate], session: str, access: str, prompt: bytes, *
             print(f"failover: session {session} cannot move across providers; starting new with only this prompt",
                   file=sys.stderr)
         tried += 1
-        status, reply = attempt(cli, worksheet, candidate, this_session, access, prompt, remember,
-                                stream=stream, events=events)
+        status, reply, record = attempt(cli, worksheet, candidate, this_session, access, prompt, remember,
+                                        stream=stream, events=events)
         if status == REFUSAL:
             if event_writer is not None:
                 reason = LAST_SESSION.get("refusal", "provider refused the attempt")
                 event_writer.error(f"{candidate.label()} refused ({reason})")
-            if stream and reply:
-                print(f"failover: {candidate.label()} refused after streaming output; not retrying", file=sys.stderr)
+            auth = record.get("refusal") == "auth"
+            if auth:
+                result.update(reason="auth", code=record["code"])
+            elif record.get("refusal") == "limit":
+                result["reason"] = "limit"
+            if (stream and reply) or (auth and (reply or LAST_SESSION.get("executed"))):
+                if not stream:
+                    sys.stdout.buffer.write(reply)
+                    sys.stdout.buffer.flush()
+                evidence = "possible execution" if auth else "streaming output"
+                print(f"failover: {candidate.label()} refused after {evidence}; not retrying", file=sys.stderr)
+                if json_output and record:
+                    print(json.dumps(record, separators=(",", ":")), file=sys.stderr)
                 return status
             print(f"failover: {candidate.label()} refused", file=sys.stderr)
             continue
@@ -1316,8 +1345,7 @@ def run(candidates: list[Candidate], session: str, access: str, prompt: bytes, *
               + (f" requested={requested.provider_arg()}/{requested.model}/{requested.effort}" if moved else ""),
               file=sys.stderr)
         return status
-    print("failover: all routes refused or were skipped; there is no answer", file=sys.stderr)
-    return REFUSAL
+    return report_exhausted(results, json_output)
 
 
 def read_prompt(prompt: str) -> bytes:
@@ -1340,12 +1368,12 @@ def avoid_family(candidate: Candidate) -> str:
     return next((family for family, pattern in AVOID_FAMILIES if re.search(pattern, text)), "")
 
 
-def avoid(candidates: list[Candidate], names: set[str]) -> list[Candidate]:
+def avoid(candidates: list[Candidate], names: set[str], *, allow_empty: bool = False) -> list[Candidate]:
     if not names:
         return candidates
     families = {AVOID_NAMES[name] for name in names if name in AVOID_NAMES}
     kept = [item for item in candidates if avoid_family(item) not in families and item.provider not in names]
-    if not kept:
+    if not kept and not allow_empty:
         raise Failure(f"--avoid={','.join(sorted(names))} leaves no rung to run")
     return kept
 
@@ -1451,7 +1479,7 @@ def main(argv: list[str]) -> int:
                                  lowest_tier=options["lowest_tier"])
             if route["kind"] == "panel":
                 raise Failure(f"route '{options['route']}' is a panel; run its members with `jamsession route`")
-            candidates = owner_first(avoid(route["candidates"], options["avoid"]), session)
+            candidates = owner_first(avoid(route["candidates"], options["avoid"], allow_empty=True), session)
             min_usage = route["skip_below_usage"] if options["min_usage"] is None else options["min_usage"]
         else:
             if len(rest) != 6:
@@ -1462,17 +1490,23 @@ def main(argv: list[str]) -> int:
                 account = accounts.resolve(provider, named)
                 # Warn once for the caller's bare provider. Do not pin the
                 # argument; the ladder still walks every account.
-                accounts.warn_bare(provider, named, session)
+                if not account and not any(accounts.active_auth_hold(provider, name) for name in accounts.names(provider)):
+                    accounts.warn_bare(provider, named, session)
             except accounts.AccountError as error:
                 raise Failure(str(error)) from None
             candidates = avoid(ladder(load_models(), provider, model, effort, options["allow_lower"],
-                                      options["lowest_tier"], account), options["avoid"])
+                                      options["lowest_tier"], account), options["avoid"], allow_empty=True)
+            recorded = accounts.lookup(provider, session)
+            if recorded and not account and candidates and candidates[0].provider == provider:
+                first = candidates[0]
+                if pool_of(first) != (provider, recorded):
+                    candidates = dedupe([replace(first, account=recorded)] + candidates)
             min_usage = DEFAULT_MIN_USAGE if options["min_usage"] is None else options["min_usage"]
         if access not in ("read", "edit"):
             raise Failure("access must be read or edit")
         return run(candidates, session, access, read_prompt(prompt), cli=cli, worksheet=options["worksheet"],
                    min_usage=min_usage, remember=bool(options["route"]), stream=options["stream"],
-                   events=options["events"])
+                   events=options["events"], json_output=bool(options["json"]))
     raise Failure(f"unknown command '{command}'")
 
 

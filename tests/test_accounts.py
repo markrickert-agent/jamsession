@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 import unittest
@@ -64,9 +65,12 @@ class AccountHarness(unittest.TestCase):
         self.env = os.environ.copy()
         for name in ("JAMSESSION_HOME", "JAMSESSION_ADAPTER_DIR", "JAMSESSION_CLAUDE_ACCOUNT",
                      "JAMSESSION_CODEX_ACCOUNT", "CLAUDE_CONFIG_DIR", "CODEX_HOME",
+                     "JAMSESSION_ACCOUNT_NAME", "JAMSESSION_ACCOUNT_PROVIDER",
+                     "JAMSESSION_ACCOUNT_KIND", "JAMSESSION_ACCOUNT_BACKEND",
                      "TEST_ACCOUNT_MARKER", "JAMSESSION_USAGE_JSON", "JAMSESSION_MODELS",
                      "JAMSESSION_USAGE_FIXTURE_DIR", "JAMSESSION_LATEST_CACHE",
-                     "JAMSESSION_USAGE_CACHE", "JAMSESSION_FAILOVER_STEP"):
+                     "JAMSESSION_USAGE_CACHE", "JAMSESSION_FAILOVER_STEP",
+                     "JAMSESSION_AUTH_STATE"):
             self.env.pop(name, None)
         self.usage_cache = self.root / "usage-cache.json"
         self.env.update({
@@ -79,6 +83,7 @@ class AccountHarness(unittest.TestCase):
             "ACCOUNT_LOG": str(self.log),
             "CLAUDE_CONFIG_DIR": "/ambient/claude",
             "JAMSESSION_USAGE_CACHE": str(self.usage_cache),
+            "JAMSESSION_AUTH_STATE": str(self.root / "auth-state.json"),
         })
 
     def tearDown(self):
@@ -693,6 +698,24 @@ class FailoverOrderTests(AccountHarness):
         self.tiers = self.root / "tiers.toml"
         self.extra = {"JAMSESSION_MODELS": str(self.tiers), "JAMSESSION_LATEST_CACHE": str(self.root / "latest.json")}
 
+    def use_auth_record_adapter(self):
+        fake = self.root / "claude"
+        fake.write_text("""#!/bin/sh
+[ -z "${JAMSESSION_REFUSAL_RESULT:-}${JAMSESSION_REFUSAL_RECORD:-}" ] || exit 9
+printf 'run %s\\n' "$TEST_ACCOUNT_MARKER" >>"$ACCOUNT_LOG"
+if [ "$TEST_ACCOUNT_MARKER" = a ]; then
+    echo 'Error: 401 Unauthorized' >&2
+    exit 1
+fi
+echo answer
+""")
+        fake.chmod(0o755)
+        self.extra.update(JAMSESSION_ADAPTER_DIR=str(ROOT / "adapters"), JAMSESSION_CLAUDE_BIN=str(fake),
+                          JAMSESSION_AUTH_HOLD="600")
+        self.write_accounts('[claude.api]\nenv = { TEST_ACCOUNT_MARKER = "api" }\n'
+                            '[claude.a]\nenv = { TEST_ACCOUNT_MARKER = "a" }\n')
+        self.tiers.write_text(opus_tiers('  { harness = "claude", id = "opus-test" },'))
+
     def test_three_accounts_fail_over_in_file_order(self):
         self.write_accounts(
             '[claude.a]\nenv = { TEST_ACCOUNT_MARKER = "a" }\n\n'
@@ -708,6 +731,45 @@ class FailoverOrderTests(AccountHarness):
         self.assertIn("ran: provider=claude:c", reply.stderr)
         self.assertLess(reply.stderr.index("claude:a"), reply.stderr.index("claude:b"))
         self.assertLess(reply.stderr.index("claude:b"), reply.stderr.index("claude:c"))
+
+    def test_resumed_failover_honors_hold_but_direct_resume_still_attempts_owner(self):
+        self.use_auth_record_adapter()
+        refused = self.jam("run", "claude:a", "new", "opus-test", "high", "edit", "hi", extra=self.extra)
+        self.assertEqual(refused.returncode, 75, refused.stderr)
+        session = next(line.split()[1] for line in refused.stderr.splitlines() if line.startswith("session: "))
+        held = self.jam("run", "--failover", "--min-usage", "0", "claude", session, "opus-test", "high",
+                        "edit", "hi", extra=self.extra)
+        self.assertEqual(held.returncode, 0, held.stderr)
+        self.assertIn("skipping claude:a opus-test high (authentication hold)", held.stderr)
+        self.assertIn("ran: provider=claude:api", held.stderr)
+        direct = self.jam("run", "claude:a", session, "opus-test", "high", "edit", "hi", extra=self.extra)
+        self.assertEqual(direct.returncode, 75, direct.stderr)
+        self.assertEqual(self.launches(), ["run a", "run api", "run a"])
+
+    def test_routed_attempts_consume_one_private_refusal_record(self):
+        self.use_auth_record_adapter()
+        self.write_accounts('[claude.a]\nenv = { TEST_ACCOUNT_MARKER = "a" }\n'
+                            '[claude.api]\nenv = { TEST_ACCOUNT_MARKER = "api" }\n')
+        args = ["--failover", "--min-usage", "0", "claude", "new", "opus-test", "high", "edit", "hi"]
+        reply = self.jam("run", "--json", *args, extra=self.extra)
+        self.assertEqual(reply.returncode, 0, reply.stderr)
+        self.assertEqual(self.launches(), ["run a", "run api"])
+        self.assertNotIn('{"refusal"', reply.stderr)
+        self.assertEqual(reply.stderr.count("refusal: auth:"), 1)
+
+        self.write_accounts('[claude.a]\nenv = { TEST_ACCOUNT_MARKER = "a" }\n')
+        held = self.jam("run", "--json", *args, extra=self.extra)
+        self.assertEqual(held.returncode, 75, held.stderr)
+        self.assertEqual(self.launches(), ["run a", "run api"])
+        (self.root / "auth-state.json").unlink()
+        (self.root / "log.md").touch()
+        refused = self.jam("run", "--json", "--worksheet", str(self.root / "log.md"), *args, extra=self.extra)
+        self.assertEqual(refused.returncode, 75, refused.stderr)
+        self.assertEqual(self.launches(), ["run a", "run api", "run a"])
+        for result in (held, refused):
+            records = [json.loads(line) for line in result.stderr.splitlines() if line.startswith('{"refusal"')]
+            self.assertEqual(records, [{"refusal": "routes_exhausted", "candidates": [
+                {"provider": "claude", "account": "a", "reason": "auth", "code": "unauthorized"}]}], result.stderr)
 
     def test_named_vias_keep_listed_order_without_renaming_the_default(self):
         self.write_accounts(
@@ -1377,6 +1439,518 @@ class BareProviderWarningTests(AccountHarness):
         self.assertIn("Using claude:personal.", reply.stderr)
         self.assertIn("MARKER=work", reply.stdout)
         self.assertEqual(self.launches(), ["run work"])
+
+
+AUTH_STUB = """#!/bin/sh
+case "${FAKE_AUTH_MODE:-expired}" in
+  expired) printf '%s\\n' 'Error: 401 Unauthorized: authentication token has expired (token_expired)' >&2 ;;
+  invalid) printf '%s\\n' 'Error: invalid_api_key: API key rejected' >&2 ;;
+  unauthorized) printf '%s\\n' 'Error: 401 Unauthorized: authentication required' >&2 ;;
+  limit) printf '%s\\n' "Error: You've hit your usage limit" >&2 ;;
+esac
+exit 1
+"""
+
+
+class CodexProbeHarness(AccountHarness):
+    def setUp(self):
+        super().setUp()
+        self.binary = self.root / "codex"
+        self.binary.write_text(r"""#!/usr/bin/env python3
+import json, os, sys, time
+from pathlib import Path
+
+if sys.argv[1:] == ["--version"]:
+    print("codex test")
+elif sys.argv[1:] == ["login", "status"]:
+    print("Logged in using ChatGPT")
+elif sys.argv[1:] == ["app-server", "--stdio"]:
+    log = Path(os.environ["ACCOUNT_LOG"])
+    requests = [json.loads(sys.stdin.readline()) for _ in range(2)]
+    with log.open("a") as out:
+        print(json.dumps([sys.argv[0], os.getenv("CODEX_HOME"), requests, os.getpid()]), file=out)
+    reply = os.environ["STUB_REPLY"]
+    if reply == "timeout":
+        time.sleep(60)
+    print('{"id":1,"result":{}}', flush=True)
+    print(reply, flush=True)
+    if reply.startswith('{"id": 2, "result":') and not sys.stdin.read():
+        log.with_suffix(".closed").touch()
+else:
+    sys.exit(9)
+""")
+        self.binary.chmod(0o755)
+        for key in ("JAMSESSION_USAGE_FIXTURE_DIR", "JAMSESSION_CODEX_PROFILE", "JAMSESSION_CODEX_CONFIG",
+                    "CODEX_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_ACCESS_TOKEN", "JAMSESSION_HOME"):
+            self.env.pop(key, None)
+        self.ready = {"id": 2, "result": {"rateLimitsByLimitId": {"codex": {"primary": {
+            "usedPercent": 25, "windowDurationMins": 10080}}}}}
+        self.env.update(JAMSESSION_ADAPTER_DIR=str(ROOT / "adapters"), JAMSESSION_CODEX_BIN=str(self.binary),
+                        STUB_REPLY=json.dumps(self.ready), JAMSESSION_AUTH_HOLD="600", JAMSESSION_NOW="1000")
+
+    def error(self, message):
+        return json.dumps({"id": 2, "error": {"code": -32000, "message": message}})
+
+
+class CodexAuthProbeTests(CodexProbeHarness):
+    def test_codex_probe_maps_only_account_scoped_evidence(self):
+        for raw, expected in [
+            (json.dumps(self.ready), {"status": "ready"}),
+            (self.error("401 Unauthorized: token_expired"), {"status": "expired", "code": "token_expired"}),
+            (self.error("unknown token"), {"status": "invalid", "code": "unauthorized"}),
+            (self.error("invalid_api_key"), {"status": "invalid", "code": "invalid_key"}),
+            (self.error("not logged in"), {"status": "unauthenticated"}),
+            (self.error("connection refused"), {"status": "unreachable", "code": "network_error"}),
+            (self.error("connection error: upstream diagnostic token_expired"),
+             {"status": "unreachable", "code": "network_error"}),
+            (self.error("timeout while reading token_expired"), {"status": "unreachable", "code": "timeout"}),
+            ('{"id":2,"error":{"message":"HTTP 403 Forbidden","data":{"debug":"token_expired"}}}',
+             {"status": "unverified"}),
+            (self.error("403 Forbidden"), {"status": "unverified"}),
+            ('{"id":3,"error":{"message":"token_expired"}}', {"status": "unverified"}),
+            ('{"id":2,"result":{"rateLimitsByLimitId":{"codex":{}}}}', {"status": "unverified"}),
+            ("Logged in using ChatGPT", {"status": "unverified"}),
+        ]:
+            with self.subTest(raw=raw):
+                reply = self.jam("_auth-check", "codex", extra={"STUB_REPLY": raw})
+                self.assertEqual(reply.returncode, 0, reply.stderr)
+                self.assertEqual(json.loads(reply.stdout), expected)
+
+    def test_codex_probe_times_out_and_reaps_the_child(self):
+        start = time.monotonic()
+        reply = self.jam("_auth-check", "codex", extra={"STUB_REPLY": "timeout"})
+        self.assertLess(time.monotonic() - start, 8)
+        self.assertEqual(json.loads(reply.stdout), {"status": "unreachable", "code": "timeout"})
+        with self.assertRaises(ProcessLookupError):
+            os.kill(json.loads(self.launches()[0])[3], 0)
+
+    def test_codex_probe_uses_named_home_and_binary_without_a_model_request(self):
+        self.write_accounts(f'[codex.work]\nbin = "{self.binary}"\nenv = {{ CODEX_HOME = "~/work" }}\n'
+                            'min_usage = 100\nskip_until = "2099-01-01T00:00:00Z"\n')
+        self.env["JAMSESSION_CODEX_BIN"] = str(self.root / "missing")
+        reply = self.jam("_auth-check", "codex:work")
+        self.assertEqual(json.loads(reply.stdout), {"status": "ready"}, reply.stderr)
+        binary, home, requests, _ = json.loads(self.launches()[0])
+        self.assertEqual((binary, home), (str(self.binary), str(self.home / "work")))
+        self.assertEqual([(r["id"], r["method"]) for r in requests], [(1, "initialize"), (2, "account/rateLimits/read")])
+        self.assertTrue(self.log.with_suffix(".closed").exists())
+        profile = self.jam("_auth-check", "codex:work", extra={"JAMSESSION_CODEX_PROFILE": "custom"})
+        self.assertEqual(json.loads(profile.stdout), {"status": "unverified"})
+        self.assertEqual(len(self.launches()), 1)
+
+
+class AuthReportingTests(CodexProbeHarness):
+    def test_unverified_codex_modes_still_report_quota(self):
+        for override in ({"JAMSESSION_CODEX_PROFILE": "custom"}, {"OPENAI_API_KEY": "stub-key"}):
+            with self.subTest(override=override):
+                check = self.jam("accounts", "check", "codex", "--json", extra=override)
+                self.assertEqual(json.loads(check.stdout), [
+                    {"provider": "codex", "account": "@default", "status": "unverified"}])
+                usage = self.jam("usage", "codex", "--json", extra=override)
+                self.assertEqual(usage.returncode, 0, usage.stderr)
+                self.assertEqual(json.loads(usage.stdout)["providers"][0]["windows"][0]["remaining_percent"], 75)
+                report = self.jam("status", "codex", extra=override)
+                self.assertIn("75%", report.stdout)
+                state = json.loads((self.root / "auth-state.json").read_text())
+                self.assertEqual(next(iter(state["pools"].values()))["status"], "unverified")
+        self.assertEqual(len(self.launches()), 4)
+
+    def test_held_claude_refusal_outlives_freshness_without_a_live_probe(self):
+        self.write_accounts("[claude.work]\n")
+        self.binary.write_text(AUTH_STUB)
+        refused = self.jam("run", "claude:work", "new", "default", "default", "edit", "hi",
+                           extra={"JAMSESSION_CLAUDE_BIN": str(self.binary), "FAKE_AUTH_MODE": "invalid"})
+        self.assertEqual(refused.returncode, 75, refused.stderr)
+        self.env.update(JAMSESSION_NOW="1061", JAMSESSION_CLAUDE_BIN="/bin/true")
+        for command in ("doctor", "status"):
+            result = self.jam(command, "claude:work")
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("Authentication: invalid (invalid_key).", result.stdout)
+            self.assertNotIn("authentication: ready", result.stdout)
+        check = self.jam("accounts", "check", "claude:work")
+        self.assertEqual(check.stdout, "claude:work  unverified\n")
+        self.assertEqual(check.returncode, 2)
+        recovered = self.jam("doctor", "claude:work", extra={"JAMSESSION_NOW": "1600"})
+        self.assertIn("authentication: ready", recovered.stdout)
+
+    def test_default_expiry_and_named_key_rejection_use_the_right_remedy(self):
+        expired = self.jam("doctor", "codex", extra={"STUB_REPLY": self.error("token_expired")})
+        self.assertEqual(expired.stdout.strip(), "Authentication: expired (token_expired). Run: codex login")
+        self.write_accounts("[codex.home]\n[codex.work]\n")
+        invalid = self.jam("status", "codex:work", extra={"STUB_REPLY": self.error("invalid_api_key")})
+        self.assertEqual(invalid.returncode, 1, invalid.stderr)
+        self.assertIn("Authentication: invalid (invalid_key). Reauthenticate with the provider CLI for codex:work.",
+                      invalid.stdout.splitlines())
+        self.assertIn("codex/work         auth invalid", invalid.stdout.splitlines())
+        usage = self.jam("usage", "codex:work", "--json")
+        self.assertEqual(json.loads(usage.stdout)["providers"][0], {
+            "agent": "codex", "account": "work", "status": "unavailable", "windows": [],
+            "error": {"code": "auth_invalid", "message": "auth invalid"}})
+        self.assertEqual(len(self.launches()), 2)
+
+    def test_codex_status_checks_once_and_reports_expired_everywhere(self):
+        self.write_accounts('[codex.work]\nenv = { CODEX_HOME = "~/work" }\n')
+        expired = self.error("401 Unauthorized: token_expired")
+        result = self.jam("status", "codex:work", extra={"STUB_REPLY": expired})
+        self.assertEqual(result.returncode, 1, result.stderr)
+        line = "Authentication: expired (token_expired). Run codex login using the CODEX_HOME configured for codex:work."
+        self.assertIn(line, result.stdout.splitlines())
+        self.assertIn("codex     auth expired", result.stdout.splitlines())
+        self.assertNotIn("Logged in", result.stdout)
+        doctor = self.jam("doctor", "codex")
+        self.assertEqual(doctor.returncode, 1, doctor.stderr)
+        self.assertEqual(doctor.stdout.strip(), line)
+        usage = self.jam("usage", "codex", "--json")
+        self.assertEqual(usage.returncode, 1, usage.stderr)
+        self.assertEqual(json.loads(usage.stdout), {"schema_version": 1, "status": "failed", "providers": [
+            {"agent": "codex", "status": "unavailable", "windows": [],
+             "error": {"code": "auth_expired", "message": "auth expired"}}]})
+        self.assertEqual(len(self.launches()), 1)
+
+    def test_healthy_status_preserves_login_text_and_quota_shape(self):
+        result = self.jam("status", "codex")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Logged in using ChatGPT\n\nUsage:\n", result.stdout)
+        self.assertIn("75%", result.stdout)
+        self.assertEqual(len(self.launches()), 1)
+        usage = self.jam("usage", "codex", "--json")
+        self.assertEqual(json.loads(usage.stdout)["providers"][0]["windows"], [
+            {"bucket_id": "codex:primary", "label": "codex", "used_percent": 25, "remaining_percent": 75,
+             "window_minutes": 10080, "reset_display": "not exposed"}])
+        claude = self.jam("doctor", "claude", extra={"JAMSESSION_CLAUDE_BIN": "/bin/true"})
+        self.assertIn("authentication: ready", claude.stdout.splitlines())
+
+    def test_unreachable_and_unmetered_usage_do_not_infer_expiration(self):
+        result = self.jam("status", "codex", extra={"STUB_REPLY": "timeout"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Authentication: unreachable (timeout).", result.stdout)
+        self.assertNotIn("expired", result.stdout)
+        self.assertEqual(len(self.launches()), 1)
+        self.write_accounts("[copilot.local]\n")
+        state = self.root / "auth-state.json"
+        before = state.read_bytes()
+        usage = self.jam("usage", "copilot:local", "--json",
+                         extra={"JAMSESSION_COPILOT_BIN": str(self.root / "missing")})
+        self.assertEqual(json.loads(usage.stdout)["providers"][0]["error"]["code"], "usage_unavailable")
+        self.assertEqual(state.read_bytes(), before)
+
+    def test_status_rechecks_old_auth_and_clears_hold_on_verified_success(self):
+        self.write_accounts("[codex.work]\n")
+        expired = self.jam("doctor", "codex", extra={"STUB_REPLY": self.error("token_expired")})
+        self.assertEqual(expired.returncode, 1, expired.stderr)
+        self.env["JAMSESSION_NOW"] = "1060"
+        result = self.jam("status", "codex")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Logged in using ChatGPT", result.stdout)
+        self.assertEqual(len(self.launches()), 2)
+        routed = self.jam("run", "--failover", "--min-usage", "0", "codex:work", "new", "unlisted",
+                          "default", "edit", "hi", extra={"JAMSESSION_ADAPTER_DIR": str(self.root / "adapters")})
+        self.assertEqual(routed.returncode, 0, routed.stderr)
+        self.assertIn("ran: provider=codex:work", routed.stderr)
+
+
+class AccountsCheckTests(CodexProbeHarness):
+    def test_check_json_rejects_adapter_identity_and_diagnostic_fields(self):
+        self.write_accounts("[codex.work]\n")
+        adapter = self.root / "adapters" / "jamsession_codex"
+        adapter.write_text("""#!/bin/sh
+echo '{"provider":"other","account":"wrong","status":"invalid","code":"invalid_key","debug":"stub-secret"}'
+""")
+        result = self.jam("accounts", "check", "codex:work", "--json",
+                          extra={"JAMSESSION_ADAPTER_DIR": str(adapter.parent)})
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(json.loads(result.stdout), [
+            {"provider": "codex", "account": "work", "status": "invalid", "code": "invalid_key"}])
+        self.assertNotIn("stub-secret", (self.root / "auth-state.json").read_text())
+
+    def test_adapter_observation_time_and_late_results_use_the_newest_evidence(self):
+        clock = self.root / "clock"
+        python = self.root / "python-clock"
+        python.write_text("""#!/bin/sh
+export JAMSESSION_NOW="$(cat "$TEST_CLOCK")"
+exec python3 "$@"
+""")
+        python.chmod(0o755)
+        stub = self.root / "run-stub"
+        stub.write_text(AUTH_STUB.replace("#!/bin/sh", '#!/bin/sh\necho "$FAIL_AT" > "$TEST_CLOCK"'))
+        stub.chmod(0o755)
+        state = self.root / "auth-state.json"
+
+        def refuse(now, mode):
+            clock.write_text("1")
+            result = self.jam("run", "codex", "new", "default", "default", "edit", "hi", extra={
+                "JAMSESSION_CODEX_BIN": str(stub), "FAKE_AUTH_MODE": mode,
+                "JAMSESSION_PYTHON_BIN": str(python), "TEST_CLOCK": str(clock),
+                "JAMSESSION_NOW": "1", "FAIL_AT": str(now)})
+            self.assertEqual(result.returncode, 75, result.stderr)
+            return next(iter(json.loads(state.read_text())["pools"].values()))
+
+        observed = refuse(1000, "expired")
+        self.assertEqual((observed["refused_at"], observed["hold_until"]), (1000, 1600))
+        self.assertEqual(refuse(900, "invalid"), observed)
+        stale = self.jam("accounts", "check", "codex", "--json", extra={"JAMSESSION_NOW": "950"})
+        self.assertEqual(stale.returncode, 1, stale.stderr)
+        self.assertEqual(json.loads(stale.stdout)[0]["code"], "token_expired")
+        healthy = self.jam("accounts", "check", "codex", extra={"JAMSESSION_NOW": "1100"})
+        self.assertEqual(healthy.returncode, 0, healthy.stderr)
+        self.assertEqual(refuse(1050, "expired")["status"], "ready")
+        late = self.jam("accounts", "check", "codex", "--json",
+                        extra={"JAMSESSION_NOW": "1075", "STUB_REPLY": self.error("token_expired")})
+        self.assertEqual(late.returncode, 0, late.stderr)
+        self.assertEqual(json.loads(late.stdout)[0]["status"], "ready")
+        self.assertEqual(refuse(1200, "invalid")["code"], "invalid_key")
+
+    def test_check_lists_pools_in_order_and_matches_json_schema(self):
+        self.write_accounts("[codex.work]\n[codex.home]\n[claude.team]\n[copilot.local]\n[copilot.remote]\n")
+        providers = self.jam("providers").stdout.splitlines()
+        accounts = {"codex": ["work", "home"], "claude": ["team"], "copilot": ["local", "remote"]}
+        expected = []
+        for provider in providers:
+            for account in accounts.get(provider, ["@default"]):
+                status = "ready" if provider == "codex" else "unverified"
+                if (provider, account) == ("copilot", "local"):
+                    status = "skipped"
+                expected.append({"provider": provider, "account": account, "status": status})
+        human = self.jam("accounts", "check")
+        self.assertEqual(human.returncode, 2, human.stderr)
+        self.assertEqual(human.stdout, "".join(
+            f"{row['provider']}:{row['account']}  {row['status']}\n" for row in expected))
+        report = self.jam("accounts", "check", "--json")
+        self.assertEqual(json.loads(report.stdout), expected)
+        alias = self.jam("accounts", "check", "gemini")
+        self.assertEqual(alias.stdout, "antigravity:@default  unverified\n")
+        codex = self.jam("accounts", "check", "codex")
+        self.assertEqual(codex.returncode, 0, codex.stderr)
+        self.assertEqual(codex.stdout, "codex:work  ready\ncodex:home  ready\n")
+        single = self.jam("accounts", "check", "codex:home")
+        self.assertEqual(single.stdout, "codex:home  ready\n")
+        self.assertEqual(len(self.launches()), 7)
+
+    def test_check_exit_precedence_and_skipped_local_pool(self):
+        copilot = self.root / "copilot"
+        copilot.write_text('#!/bin/sh\necho invoked >>"$ACCOUNT_LOG"\n')
+        copilot.chmod(0o755)
+        self.env["JAMSESSION_COPILOT_BIN"] = str(copilot)
+        self.write_accounts('[copilot.local]\n[codex.work]\nenv = { STUB_REPLY = "timeout" }\n[codex.home]\n')
+        skipped = self.jam("accounts", "check", "copilot:local")
+        self.assertEqual(skipped.returncode, 0, skipped.stderr)
+        self.assertEqual(skipped.stdout, "copilot:local  skipped\n")
+        self.assertEqual(self.jam("accounts", "check", "claude").returncode, 2)
+        for args in [("unknown",), ("codex:unknown",), ("codex:",), ("codex", "claude"),
+                     ("--bad",), ("--json", "--json")]:
+            with self.subTest(args=args):
+                bad = self.jam("accounts", "check", *args)
+                self.assertEqual(bad.returncode, 2)
+                self.assertEqual(bad.stdout, "")
+                self.assertTrue(bad.stderr)
+        self.assertEqual(self.launches(), [])
+        mixed = self.jam("accounts", "check", "codex", "--json",
+                         extra={"STUB_REPLY": self.error("token_expired")})
+        self.assertEqual(mixed.returncode, 1, mixed.stderr)
+        self.assertEqual(json.loads(mixed.stdout), [
+            {"provider": "codex", "account": "work", "status": "unreachable", "code": "timeout"},
+            {"provider": "codex", "account": "home", "status": "expired", "code": "token_expired"}])
+        network = self.jam("accounts", "check", "codex:home", extra={"STUB_REPLY": self.error("network error")})
+        self.assertEqual(network.returncode, 2, network.stderr)
+        held = self.jam("run", "--failover", "codex:home", "new", "unlisted", "default", "edit", "hi")
+        self.assertEqual(held.returncode, 75, held.stderr)
+        self.assertIn("failover: route result: codex:home auth (token_expired)", held.stderr)
+        missing = self.jam("accounts", "check", "codex:home", extra={"STUB_REPLY": self.error("not signed in")})
+        self.assertEqual(missing.returncode, 1, missing.stderr)
+        self.assertEqual(missing.stdout, "codex:home  unauthenticated\n")
+
+    def test_check_after_relogin_forces_probe_and_clears_hold(self):
+        expired = self.jam("doctor", "codex", extra={"STUB_REPLY": self.error("token_expired")})
+        self.assertEqual(expired.returncode, 1, expired.stderr)
+        self.env["JAMSESSION_NOW"] = "1001"
+        healthy = self.jam("accounts", "check", "codex", "--json")
+        self.assertEqual(healthy.returncode, 0, healthy.stderr)
+        self.assertEqual(json.loads(healthy.stdout), [
+            {"provider": "codex", "account": "@default", "status": "ready"}])
+        self.assertEqual(len(self.launches()), 2)
+        state = json.loads((self.root / "auth-state.json").read_text())
+        self.assertEqual(next(iter(state["pools"].values()))["hold_until"], 0)
+
+
+class AuthStateTests(AccountHarness):
+    def state_env(self, **extra):
+        env = dict(self.env, JAMSESSION_AUTH_STATE=str(self.root / "auth-state.json"),
+                   JAMSESSION_AUTH_HOLD="600")
+        for name in ("JAMSESSION_ADAPTER_DIR", "JAMSESSION_HOME", "JAMSESSION_NOW"):
+            env.pop(name, None)
+        env.update(extra)
+        return env
+
+    def module(self):
+        sys.path.insert(0, str(ROOT / "usage"))
+        import jamsession_accounts
+        return jamsession_accounts
+
+    def helper(self, *args, env=None):
+        return subprocess.run(
+            [sys.executable, str(ROOT / "usage" / "jamsession_accounts.py"), *args],
+            env=env or self.state_env(), capture_output=True, text=True, timeout=30)
+
+    def hold(self, provider, account="", now=None, extra=None):
+        settings = self.state_env(**(extra or {}))
+        with unittest.mock.patch.dict(os.environ, settings):
+            if now is not None:
+                os.environ["JAMSESSION_NOW"] = str(now)
+            return self.module().active_auth_hold(provider, account)
+
+    def test_auth_hold_uses_effective_pool_and_expires_at_ttl(self):
+        self.write_accounts(
+            "[codex.work]\n"
+            'env = { TEST_ACCOUNT_MARKER = "work" }\n'
+            "\n"
+            "[codex.personal]\n"
+            'env = { TEST_ACCOUNT_MARKER = "personal" }\n'
+        )
+        refused = self.helper("auth-refusal", "codex", "work", "token_expired", "1000",
+                              env=self.state_env(JAMSESSION_NOW="1000"))
+        self.assertEqual(refused.returncode, 0, refused.stderr)
+        self.assertIsNotNone(self.hold("codex", "work", now=1599))
+        self.assertIsNone(self.hold("codex", "work", now=1599, extra={"JAMSESSION_AUTH_HOLD": "0"}))
+        self.assertIsNotNone(self.hold("codex", now=1599))
+        self.assertIsNotNone(self.hold("codex", "@default", now=1599))
+        self.assertIsNone(self.hold("codex", "work", now=1600))
+        self.assertIsNone(self.hold("codex", "personal", now=1000))
+        self.assertIsNone(self.hold("devin", "", now=1000))
+
+        # Another accounts file has its own pools and no hold.
+        other = self.root / "other-accounts.toml"
+        other.write_text("[codex.work]\nenv = {}\n")
+        settings = self.state_env(JAMSESSION_NOW="1000")
+        with unittest.mock.patch.dict(os.environ, settings):
+            os.environ["JAMSESSION_ACCOUNTS"] = str(other)
+            self.assertIsNone(self.module().active_auth_hold("codex", "work"))
+
+        # Zero disables the cross-run hold immediately.
+        self.helper("auth-refusal", "codex", "personal", "unauthorized", "1200",
+                    env=self.state_env(JAMSESSION_NOW="1200", JAMSESSION_AUTH_HOLD="0"))
+        self.assertIsNone(self.hold("codex", "personal", now=1200))
+
+    def test_newer_ready_check_clears_hold_and_older_check_cannot(self):
+        self.write_accounts("[codex.work]\nenv = {}\n")
+        module = self.module()
+        settings = self.state_env(JAMSESSION_NOW="1100")
+        with unittest.mock.patch.dict(os.environ, settings):
+            module.record_auth_refusal("codex", "work", "token_expired", observed_at=1100.0)
+            module.record_auth_probe("codex", "work", "ready", observed_at=1150.0, started_at=1050.0)
+            self.assertIsNotNone(module.active_auth_hold("codex", "work", now=1150.0))
+            module.record_auth_probe("codex", "work", "unreachable", "timeout",
+                                     observed_at=1210.0, started_at=1200.0)
+            self.assertIsNotNone(module.active_auth_hold("codex", "work", now=1210.0))
+            module.record_auth_probe("codex", "work", "ready", observed_at=1260.0, started_at=1250.0)
+            self.assertIsNone(module.active_auth_hold("codex", "work", now=1260.0))
+
+    def test_overlapping_probes_keep_the_later_start_in_both_completion_orders(self):
+        module = self.module()
+        with unittest.mock.patch.dict(os.environ, self.state_env()):
+            for account, later_first in (("work", True), ("personal", False)):
+                probes = [("expired", "token_expired", 1000), ("ready", "", 1010)]
+                if later_first:
+                    probes.reverse()
+                for end, (status, code, start) in enumerate(probes, 1020):
+                    winner = module.record_auth_probe("codex", account, status, code,
+                                                      observed_at=end, started_at=start)
+                self.assertEqual(winner["status"], "ready")
+                self.assertIsNone(module.active_auth_hold("codex", account, now=1022))
+
+    def test_auth_state_merges_concurrent_writes_and_ignores_corruption(self):
+        self.write_accounts(
+            "[codex.work]\n"
+            'env = { TEST_ACCOUNT_MARKER = "work" }\n'
+            "\n"
+            "[codex.personal]\n"
+            'env = { TEST_ACCOUNT_MARKER = "personal" }\n'
+        )
+        secret = "sk-live-do-not-persist-4321"
+        for name in ("work", "personal"):
+            self.env[f"{name.upper()}_SECRET"] = secret
+
+        def write(account):
+            return self.helper("auth-refusal", "codex", account, "unauthorized", "1000",
+                               env=self.state_env(JAMSESSION_NOW="1000"))
+
+        threads = [threading.Thread(target=write, args=(name,)) for name in ("work", "personal")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
+        state = self.root / "auth-state.json"
+        parsed = json.loads(state.read_text())
+        accounts = {entry["account"] for entry in parsed["pools"].values()}
+        self.assertEqual(accounts, {"work", "personal"})
+        self.assertEqual(state.stat().st_mode & 0o777, 0o600)
+        text = state.read_text()
+        self.assertNotIn(secret, text)
+        self.assertNotIn("401", text)
+        self.assertNotIn("Error:", text)
+
+        state.write_text("{not json\n")
+        module = self.module()
+        with unittest.mock.patch.dict(os.environ, self.state_env()):
+            self.assertEqual(module.read_auth_state(), {})
+            self.assertIsNone(module.active_auth_hold("codex", "work"))
+
+    def test_direct_refusal_records_auth_but_limit_and_local_copilot_do_not(self):
+        binary = self.root / "stub-agent"
+        binary.write_text(AUTH_STUB)
+        binary.chmod(0o755)
+        state = self.root / "auth-state.json"
+        env = self.state_env()
+        env.update({
+            "JAMSESSION_CODEX_BIN": str(binary),
+            "JAMSESSION_COPILOT_BIN": str(binary),
+            "JAMSESSION_CODEX_CONTROL_SOCKET": str(self.root / "no-socket"),
+        })
+
+        def run(*args, mode="expired"):
+            settings = dict(env, FAKE_AUTH_MODE=mode)
+            return subprocess.run(
+                [str(ROOT / "jamsession"), "run", *args, "new", "default", "default", "edit", "hi"],
+                env=settings, capture_output=True, text=True, timeout=30)
+
+        self.write_accounts("[codex.work]\nenv = {}\n")
+        named = run("codex:work")
+        self.assertEqual(named.returncode, 75, named.stderr)
+        self.assertIn("refusal: auth: codex:work: token_expired:", named.stderr)
+        parsed = json.loads(state.read_text())
+        self.assertEqual({(entry["provider"], entry["account"]) for entry in parsed["pools"].values()},
+                         {("codex", "work")})
+
+        state.unlink(missing_ok=True)
+        self.accounts_path.unlink()
+        default = run("codex")
+        self.assertEqual(default.returncode, 75, default.stderr)
+        parsed = json.loads(state.read_text())
+        self.assertEqual({(entry["provider"], entry["account"]) for entry in parsed["pools"].values()},
+                         {("codex", "")})
+
+        # A limit refusal never creates an auth record.
+        self.write_accounts("[codex.work]\nenv = {}\n")
+        state.unlink(missing_ok=True)
+        limited = run("codex:work", mode="limit")
+        self.assertEqual(limited.returncode, 75, limited.stderr)
+        self.assertFalse(state.exists())
+
+        # The exact configured copilot:local pool is exempt from observation.
+        self.write_accounts("[copilot.local]\nenv = {}\n")
+        state.unlink(missing_ok=True)
+        local = run("copilot:local")
+        self.assertEqual(local.returncode, 75, local.stderr)
+        self.assertIn("refusal: auth: copilot:local:", local.stderr)
+        self.assertFalse(state.exists())
+
+        # An unwritable state path leaves the refusal and exit unchanged.
+        blocked = self.root / "blocked-state"
+        blocked.mkdir()
+        self.write_accounts("[codex.work]\nenv = {}\n")
+        env["JAMSESSION_AUTH_STATE"] = str(blocked)
+        failed = run("codex:work")
+        self.assertEqual(failed.returncode, 75, failed.stderr)
+        self.assertIn("refusal: auth: codex:work: token_expired:", failed.stderr)
 
 
 class GrokAccountTests(unittest.TestCase):
