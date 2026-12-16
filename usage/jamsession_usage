@@ -140,7 +140,7 @@ sys.stdout.write(failover.order_window_text(sys.stdin.read()))
 known_window_minutes() {
   case "$1" in
     current_session) printf '300' ;;
-    weekly|weekly_all|weekly_fable|subscription_weekly) printf '10080' ;;
+    weekly|weekly_all|weekly_*|subscription_weekly) printf '10080' ;;
     monthly|monthly_included|monthly_auto|monthly_api|monthly_credits|monthly_premium|monthly_plan) printf '43200' ;;
     *_weekly) printf '10080' ;;
     *_daily) printf '1440' ;;
@@ -257,7 +257,7 @@ capture_tui() {
   while kill -0 "$pid" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do
     case "$provider" in
       # Claude's first-run theme picker never leads to a usage screen.
-      claude) grep -Eq 'Current week \(Fable\)|Choose the text style that looks best with your terminal' "$output" 2>/dev/null && break ;;
+      claude) awk '/Choose the text style that looks best with your terminal/ { found = 1 } /Current week \([^)]*\)/ { week = 1 } week && /[Rr]esets/ { found = 1 } END { exit !found }' "$output" 2>/dev/null && break ;;
       cursor) grep -Eq 'plan [0-9.]+% left|Included.*% used' "$output" 2>/dev/null && break ;;
       grok) grep -q 'Weekly limit' "$output" 2>/dev/null && break ;;
     esac
@@ -342,7 +342,10 @@ text_windows() {
       'Quota: '*) heading="${line#Quota: }" ;;
       *"Current session"*) heading="current_session|Current session" ;;
       *"Current week (all models)"*) heading="weekly_all|Current week (all models)" ;;
-      *"Current week (Fable)"*) heading="weekly_fable|Current week (Fable)" ;;
+      *"Current week ("*")"*)
+        label="Current week (${line#*Current week (}"; label="${label%%)*})"
+        bucket="$(printf '%s' "${label#Current week (}" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9\n' '_' | sed 's/_*$//')"
+        heading="weekly_$bucket|$label" ;;
       *"Included"*) heading="monthly_included|Monthly Included" ;;
       *"Auto"*) heading="monthly_auto|Monthly Auto" ;;
       *"API"*) heading="monthly_api|Monthly API" ;;

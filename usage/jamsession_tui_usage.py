@@ -457,7 +457,7 @@ def antigravity_json_usage(binary: str, timeout: int) -> str | None:
         return None
 
 
-CLAUDE_LINE = re.compile(r"^(Current session|Current week \([^)]*\)):\s*(\d+(?:\.\d+)?)% used(?:\s*·\s*resets\s+(.+))?$")
+CLAUDE_LINE = re.compile(r"^(Current session|Current week \([^)]*\)):\s*(\d+(?:\.\d+)?)% used(?:\s*·\s*(?!resets\b)[^·\s][^·]*)*(?:\s*·\s*resets\s+(.+))?$")
 
 
 def claude_print_text(payload) -> str | None:

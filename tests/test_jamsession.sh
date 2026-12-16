@@ -1130,6 +1130,9 @@ Resets Sep 7 at 7am
 Current week (Fable)
 24% used
 Resets Sep 7 at 7am
+Current week (Opus 4)
+12% used
+Resets Sep 7 at 7am
 EOF
 printf '%s\n' 'plan 68% left' >"$USAGE_FIXTURES/cursor.txt"
 printf '%s\n' 'Weekly limit (Pro) 35% used Resets: Sep 8, 09:00' >"$USAGE_FIXTURES/grok.txt"
@@ -1146,6 +1149,7 @@ check "aggregate usage stays complete for providers with readable quota" contain
 check "Codex usage includes multiple rate-limit buckets" contains "$stdout_file" '"bucket_id":"spark:secondary"'
 check "Cursor usage reports remaining plan percentage" contains "$stdout_file" '"remaining_percent":68'
 check "aggregate usage succeeds when every fixture parses" test "$status" -eq 0
+check "Claude reports the Opus 4 weekly window with its length" contains "$stdout_file" '"bucket_id":"weekly_opus_4","label":"Current week (Opus 4)","used_percent":12,"remaining_percent":88,"reset_display":"Sep 7 at 7am","window_minutes":10080'
 check "aggregate usage includes Muse subscription windows" contains "$stdout_file" '"bucket_id":"subscription_weekly"'
 check "aggregate usage includes Antigravity" contains "$stdout_file" '"agent":"antigravity","status":"ok"'
 run_command env JAMSESSION_USAGE_FIXTURE_DIR="$USAGE_FIXTURES" "$ROOT/jamsession" usage gemini --json
@@ -1403,6 +1407,26 @@ chmod 755 "$FAKE_BIN/claude-slow-usage"
 run_command env JAMSESSION_CLAUDE_BIN="$FAKE_BIN/claude-slow-usage" JAMSESSION_USAGE_TIMEOUT=12 \
   "$ROOT/jamsession" usage claude --json
 check "Claude usage waits for the delayed Fable window" contains "$stdout_file" '"bucket_id":"weekly_fable"'
+
+cat >"$FAKE_BIN/claude-all-models" <<'EOF'
+#!/usr/bin/env bash
+[ "${1:-}" = -p ] && exit 1
+printf 'Claude Code v9\n'
+IFS= read -r command || exit 1
+[ "$command" = /usage ] || exit 1
+printf '%s\n' \
+  'Current session' '6% used' 'Resets 4:30pm' \
+  'Current week (all models)' '15% used' 'Resets Sep 7 at 7am'
+sleep 30
+EOF
+chmod +x "$FAKE_BIN/claude-all-models"
+claude_all_models_start=$SECONDS
+run_command env HOME="$USAGE_HOME" JAMSESSION_USAGE_TIMEOUT=15 \
+  JAMSESSION_CLAUDE_BIN="$FAKE_BIN/claude-all-models" "$ROOT/jamsession" usage claude --json
+check "Claude usage succeeds without a Fable window" test "$status" -eq 0
+check "Claude usage without Fable includes the session" contains "$stdout_file" '"bucket_id":"current_session"'
+check "Claude usage without Fable includes the all-models week" contains "$stdout_file" '"bucket_id":"weekly_all"'
+check "Claude usage without Fable does not wait out the timeout" test $((SECONDS - claude_all_models_start)) -le 7
 
 # First-run onboarding stops at the theme picker and never shows a usage screen.
 cat >"$FAKE_BIN/claude-onboarding" <<'EOF'
