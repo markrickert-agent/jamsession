@@ -69,6 +69,23 @@ class AntigravityQuotaTests(unittest.TestCase):
                                  'Current week (Fable)\n3% used\nResets: Dec 14 at 6am (America/Los_Angeles)')
         self.assertIsNone(reader.claude_print_text({"is_error": True, "result": "Current session: 3% used"}))
 
+    def test_claude_print_usage_accepts_elapsed_time_segment(self):
+        result = reader.claude_print_text({"is_error": False, "result":
+            "Current session: 4% used \u00b7 2h 24m of 5h \u00b7 resets Dec 16, 2:10pm (America/Denver)\n"
+            "Current week (all models): 34% used \u00b7 day 4 of 7 \u00b7 resets Dec 20, 11am (America/Denver)"})
+        self.assertEqual(result, 'Current session\n4% used\nResets: Dec 16, 2:10pm (America/Denver)\n'
+                                 'Current week (all models)\n34% used\nResets: Dec 20, 11am (America/Denver)')
+
+    def test_claude_print_usage_accepts_multiple_segments_without_a_reset(self):
+        result = reader.claude_print_text({"is_error": False, "result":
+            "Current session: 4% used · 2h 24m of 5h · 96% left · 2h 36m remaining"})
+        self.assertEqual(result, 'Current session\n4% used\nResets: not exposed')
+
+    def test_claude_print_usage_preserves_punctuation_in_weekly_names(self):
+        result = reader.claude_print_text({"is_error": False, "result":
+            "Current week (Opus 4.1): 12% used · resets Dec 20, 11am"})
+        self.assertEqual(result, 'Current week (Opus 4.1)\n12% used\nResets: Dec 20, 11am')
+
     def test_claude_usage_reads_print_mode_json_without_a_screen(self):
         payload = '{"is_error": false, "result": "Current week (all models): 9% used \u00b7 resets Dec 14 at 6am"}'
         out = io.StringIO()
