@@ -268,6 +268,7 @@ run_agent() {
   if [ "$JAMSESSION_ACCESS" = read ] && [ "$status" -eq 0 ] && \
     grep -Fq -- 'rejected a tool call that requires confirmation' "$JAMSESSION_TEMP_DIR/err"; then
     printf 'jamsession: Devin read mode rejected a tool call that required confirmation; reply may be incomplete. Use edit access or another adapter when commands are needed.\n' >&2
+    jamsession_event error "Devin read mode rejected a tool call that required confirmation"
     read_rejected=1
     status=1
   fi
